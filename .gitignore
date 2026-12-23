@@ -9,6 +9,8 @@ server/dist_new/
 
 # Flutter / Dart Build Artifacts
 mobile_client/build/
+mobile_client/android/build/
+mobile_client/android/.kotlin/
 mobile_client/.dart_tool/
 mobile_client/.flutter-plugins
 mobile_client/.flutter-plugins-dependencies

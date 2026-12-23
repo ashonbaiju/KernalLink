@@ -32,7 +32,7 @@ except ImportError:
 try:
     import comtypes
     from comtypes import CLSCTX_ALL, GUID, IUnknown, COMMETHOD
-    from ctypes import HRESULT, POINTER, c_uint, c_void_p
+    from ctypes import HRESULT, POINTER, c_float, c_int, c_uint, c_void_p
     from ctypes.wintypes import LPCWSTR, DWORD
     HAS_COMTYPES = True
 except ImportError:
@@ -97,6 +97,26 @@ if HAS_COMTYPES:
             COMMETHOD([], HRESULT, "SetPropertyValue", (["in"], LPCWSTR, "pwstrDeviceId"), (["in"], c_void_p, "key"), (["in"], c_void_p, "pv")),
             COMMETHOD([], HRESULT, "SetDefaultEndpoint", (["in"], LPCWSTR, "pwstrDeviceId"), (["in"], c_uint, "role")),
             COMMETHOD([], HRESULT, "SetEndpointVisibility", (["in"], LPCWSTR, "pwstrDeviceId"), (["in"], c_uint, "bVisible")),
+        ]
+
+    IID_IAudioEndpointVolume = GUID("{5CDF2C82-841E-4546-9722-0CF74078229A}")
+
+    class _IAudioEndpointVolume(IUnknown):
+        _iid_ = IID_IAudioEndpointVolume
+        _methods_ = [
+            COMMETHOD([], HRESULT, "RegisterControlChangeNotify", (["in"], c_void_p, "pNotify")),
+            COMMETHOD([], HRESULT, "UnregisterControlChangeNotify", (["in"], c_void_p, "pNotify")),
+            COMMETHOD([], HRESULT, "GetChannelCount", (["out"], POINTER(c_uint), "pnChannelCount")),
+            COMMETHOD([], HRESULT, "SetMasterVolumeLevel", (["in"], c_float, "fLevelDB"), (["in"], POINTER(GUID), "pguidEventContext")),
+            COMMETHOD([], HRESULT, "SetMasterVolumeLevelScalar", (["in"], c_float, "fLevel"), (["in"], POINTER(GUID), "pguidEventContext")),
+            COMMETHOD([], HRESULT, "GetMasterVolumeLevel", (["out"], POINTER(c_float), "pfLevelDB")),
+            COMMETHOD([], HRESULT, "GetMasterVolumeLevelScalar", (["out"], POINTER(c_float), "pfLevel")),
+            COMMETHOD([], HRESULT, "SetChannelVolumeLevel", (["in"], c_uint, "nChannel"), (["in"], c_float, "fLevelDB"), (["in"], POINTER(GUID), "pguidEventContext")),
+            COMMETHOD([], HRESULT, "SetChannelVolumeLevelScalar", (["in"], c_uint, "nChannel"), (["in"], c_float, "fLevel"), (["in"], POINTER(GUID), "pguidEventContext")),
+            COMMETHOD([], HRESULT, "GetChannelVolumeLevel", (["in"], c_uint, "nChannel"), (["out"], POINTER(c_float), "pfLevelDB")),
+            COMMETHOD([], HRESULT, "GetChannelVolumeLevelScalar", (["in"], c_uint, "nChannel"), (["out"], POINTER(c_float), "pfLevel")),
+            COMMETHOD([], HRESULT, "SetMute", (["in"], c_int, "bMute"), (["in"], POINTER(GUID), "pguidEventContext")),
+            COMMETHOD([], HRESULT, "GetMute", (["out"], POINTER(c_int), "pbMute")),
         ]
 
 
@@ -454,6 +474,61 @@ def set_windows_playback_device(target: str) -> bool:
                 print(f"[!] Error switching sound device with NirCmd: {e}", flush=True)
         return True
     return False
+
+
+def get_system_volume() -> dict:
+    """Returns current Windows master playback volume (0-100) and mute state via CoreAudio COM."""
+    if not HAS_COMTYPES or sys.platform != "win32":
+        return {"volume": 100, "muted": False}
+    co_inited = False
+    try:
+        comtypes.CoInitialize()
+        co_inited = True
+        enum = comtypes.CoCreateInstance(CLSID_MMDeviceEnumerator, _IMMDeviceEnumerator, CLSCTX_ALL)
+        ep = enum.GetDefaultAudioEndpoint(0, 0)
+        iface = ep.Activate(IID_IAudioEndpointVolume, CLSCTX_ALL, None)
+        vol = ctypes.cast(iface, POINTER(_IAudioEndpointVolume))
+        pct = max(0, min(100, int(round(vol.GetMasterVolumeLevelScalar() * 100))))
+        muted = bool(vol.GetMute())
+        return {"volume": pct, "muted": muted}
+    except Exception:
+        return {"volume": 100, "muted": False}
+    finally:
+        if co_inited:
+            try:
+                comtypes.CoUninitialize()
+            except Exception:
+                pass
+
+
+def set_system_volume(percent: int = None, mute: bool = None) -> dict:
+    """Sets Windows master playback volume (0-100) and/or mute state via CoreAudio COM."""
+    if not HAS_COMTYPES or sys.platform != "win32":
+        return {"volume": 100, "muted": False}
+    co_inited = False
+    try:
+        comtypes.CoInitialize()
+        co_inited = True
+        enum = comtypes.CoCreateInstance(CLSID_MMDeviceEnumerator, _IMMDeviceEnumerator, CLSCTX_ALL)
+        ep = enum.GetDefaultAudioEndpoint(0, 0)
+        iface = ep.Activate(IID_IAudioEndpointVolume, CLSCTX_ALL, None)
+        vol = ctypes.cast(iface, POINTER(_IAudioEndpointVolume))
+        if percent is not None:
+            scalar = max(0.0, min(1.0, float(percent) / 100.0))
+            vol.SetMasterVolumeLevelScalar(scalar, None)
+        if mute is not None:
+            vol.SetMute(1 if mute else 0, None)
+        pct = max(0, min(100, int(round(vol.GetMasterVolumeLevelScalar() * 100))))
+        muted = bool(vol.GetMute())
+        return {"volume": pct, "muted": muted}
+    except Exception:
+        return get_system_volume()
+    finally:
+        if co_inited:
+            try:
+                comtypes.CoUninitialize()
+            except Exception:
+                pass
 
 
 def get_audio_devices_info() -> dict:

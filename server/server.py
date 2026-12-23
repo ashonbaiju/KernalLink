@@ -12,6 +12,8 @@ import subprocess
 import threading
 import math
 import struct
+import ctypes
+from ctypes import wintypes
 from pathlib import Path
 
 # Add current dir to path for local imports
@@ -78,6 +80,77 @@ class TouchServer:
         self.audio_relay.on_device_changed = self._on_external_audio_change
         # Initialize virtual Xbox 360 controller immediately so RDR2 and Windows games detect it continuously
         self.get_or_create_gamepad()
+        # Cached battery health % (queried once in background)
+        self._battery_health = None
+        threading.Thread(target=self._probe_battery_health, daemon=True).start()
+
+    def _probe_battery_health(self):
+        """Probes Windows battery design vs full charged capacity once at startup."""
+        if sys.platform != "win32":
+            return
+        try:
+            ps = (
+                "$b = Get-CimInstance -Namespace root\\wmi -ClassName BatteryStaticData -ErrorAction SilentlyContinue | Select-Object -First 1; "
+                "$f = Get-CimInstance -Namespace root\\wmi -ClassName BatteryFullChargedCapacity -ErrorAction SilentlyContinue | Select-Object -First 1; "
+                "if ($b -and $f -and $b.DesignedCapacity -gt 0) { "
+                "[math]::Min(100, [math]::Round(($f.FullChargedCapacity / $b.DesignedCapacity) * 100)) "
+                "}"
+            )
+            flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+            res = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", ps],
+                capture_output=True,
+                text=True,
+                timeout=6,
+                creationflags=flags,
+            )
+            out = res.stdout.strip()
+            if out.isdigit():
+                self._battery_health = max(0, min(100, int(out)))
+        except Exception:
+            pass
+
+    def build_pc_telemetry_payload(self) -> dict:
+        """Returns live PC hostname, battery/power status, and master system volume."""
+        has_battery = False
+        battery_pct = None
+        ac_online = True
+        is_charging = False
+        if sys.platform == "win32":
+            try:
+                class _SPS(ctypes.Structure):
+                    _fields_ = [
+                        ("ACLineStatus", ctypes.c_byte),
+                        ("BatteryFlag", ctypes.c_byte),
+                        ("BatteryLifePercent", ctypes.c_ubyte),
+                        ("SystemStatusFlag", ctypes.c_byte),
+                        ("BatteryLifeTime", wintypes.DWORD),
+                        ("BatteryFullLifeTime", wintypes.DWORD),
+                    ]
+                sps = _SPS()
+                if ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(sps)):
+                    ac_online = (sps.ACLineStatus == 1)
+                    flag = sps.BatteryFlag & 0xFF
+                    has_battery = not (flag & 128) and (sps.BatteryLifePercent <= 100)
+                    if has_battery:
+                        battery_pct = int(sps.BatteryLifePercent)
+                        is_charging = bool(flag & 8) or (ac_online and battery_pct < 100)
+            except Exception:
+                pass
+
+        vol_info = audio_streamer.get_system_volume()
+        return {
+            "type": "pc_telemetry",
+            "hostname": socket.gethostname(),
+            "has_battery": has_battery,
+            "battery_pct": battery_pct,
+            "ac_online": ac_online,
+            "is_charging": is_charging,
+            "battery_health": self._battery_health,
+            "power_source": "AC Power" if ac_online else "Battery",
+            "volume": vol_info.get("volume", 100),
+            "muted": vol_info.get("muted", False),
+        }
 
     def _on_external_audio_change(self):
         """Called from AudioRelay thread when Windows output device changes externally (e.g. Win+Ctrl+V)."""
@@ -231,12 +304,14 @@ class TouchServer:
             self.connected_clients.add(websocket)
             self.get_or_create_gamepad()
 
-        # Send welcome/handshake ack
+        # Send welcome/handshake ack + initial PC telemetry
         await websocket.send(json.dumps({
             "type": "handshake_ack",
             "server": "KernalLink",
             "status": "ready"
         }))
+        if not is_panel:
+            await websocket.send(json.dumps(self.build_pc_telemetry_payload()))
 
         msg_type = "unknown"
         try:
@@ -299,6 +374,32 @@ class TouchServer:
                     elif msg_type == "ping":
                         t = data.get("t", 0)
                         await websocket.send(json.dumps({"type": "pong", "t": t}))
+                        if not is_panel:
+                            await websocket.send(json.dumps(self.build_pc_telemetry_payload()))
+
+                    elif msg_type == "get_pc_telemetry":
+                        await websocket.send(json.dumps(self.build_pc_telemetry_payload()))
+
+                    elif msg_type == "set_system_volume":
+                        vol_val = data.get("volume")
+                        mute_val = data.get("mute")
+                        audio_streamer.set_system_volume(
+                            percent=int(vol_val) if vol_val is not None else None,
+                            mute=bool(mute_val) if mute_val is not None else None,
+                        )
+                        await websocket.send(json.dumps(self.build_pc_telemetry_payload()))
+
+                    elif msg_type == "power_action":
+                        act = str(data.get("action", "")).lower().strip()
+                        print(f"[*] Power action requested: {act}", flush=True)
+                        if act == "lock" and sys.platform == "win32":
+                            ctypes.windll.user32.LockWorkStation()
+                        elif act == "sleep" and sys.platform == "win32":
+                            subprocess.Popen(["rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"])
+                        elif act == "restart" and sys.platform == "win32":
+                            subprocess.Popen(["shutdown", "/r", "/t", "0"])
+                        elif act == "shutdown" and sys.platform == "win32":
+                            subprocess.Popen(["shutdown", "/s", "/t", "0"])
 
                     # --- DUAL MONITOR & SPACEDESK ENGINE ---
                     elif msg_type == "get_monitors":

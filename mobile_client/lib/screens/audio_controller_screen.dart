@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../services/connection_service.dart';
 import '../services/audio_service.dart';
+import '../widgets/neumorphic.dart';
 
 class AudioControllerScreen extends StatefulWidget {
   const AudioControllerScreen({super.key});
@@ -10,7 +11,8 @@ class AudioControllerScreen extends StatefulWidget {
   State<AudioControllerScreen> createState() => _AudioControllerScreenState();
 }
 
-class _AudioControllerScreenState extends State<AudioControllerScreen> with SingleTickerProviderStateMixin {
+class _AudioControllerScreenState extends State<AudioControllerScreen>
+    with SingleTickerProviderStateMixin {
   final ConnectionService _conn = ConnectionService();
   final AudioRelayService _audio = AudioRelayService();
   late AnimationController _animCtrl;
@@ -20,7 +22,7 @@ class _AudioControllerScreenState extends State<AudioControllerScreen> with Sing
     super.initState();
     _animCtrl = AnimationController(
       vsync: this,
-      duration: const Duration(milliseconds: 1200),
+      duration: const Duration(milliseconds: 1100),
     )..repeat(reverse: true);
 
     _audio.addListener(_onAudioUpdated);
@@ -53,553 +55,438 @@ class _AudioControllerScreenState extends State<AudioControllerScreen> with Sing
     final bool isSwitching = _audio.isSwitching;
     final String activeDev = _audio.activePcDevice;
     final double rxMb = _audio.bytesReceived / (1024 * 1024);
-    final String connType = _conn.address.startsWith('127.0.0.1') ? 'USB CABLE' : 'WI-FI';
-    final String latencyText = _conn.address.startsWith('127.0.0.1') ? '<0.5ms Ping' : '${_conn.latencyMs}ms Ping';
+    final String connType = _conn.address.startsWith('127.0.0.1') ? 'USB' : 'Wi-Fi';
+    final String latencyText =
+        _conn.address.startsWith('127.0.0.1') ? '<1ms' : '${_conn.latencyMs}ms';
 
     return Scaffold(
       backgroundColor: Colors.black,
-      body: SafeArea(
-        child: Column(
-          children: [
-            // Top Navigation & Status Bar
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-              decoration: const BoxDecoration(
-                border: Border(bottom: BorderSide(color: Color(0xFF1C1C22), width: 1.0)),
-              ),
-              child: Row(
-                children: [
-                  InkWell(
-                    onTap: () {
-                      HapticFeedback.selectionClick();
-                      Navigator.of(context).pop();
-                    },
-                    borderRadius: BorderRadius.circular(8),
-                    child: Container(
-                      padding: const EdgeInsets.all(8),
-                      decoration: BoxDecoration(
-                        color: const Color(0xFF121216),
-                        borderRadius: BorderRadius.circular(8),
-                        border: Border.all(color: const Color(0xFF27272A), width: 0.8),
+      body: NeuBackground(
+        child: SafeArea(
+          child: Column(
+            children: [
+              // Neumorphic Top Header Bar
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 10, 16, 6),
+                child: NeuCard(
+                  borderRadius: 24,
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+                  child: Row(
+                    children: [
+                      NeuButton(
+                        borderRadius: 16,
+                        padding: const EdgeInsets.all(8),
+                        onTap: () => Navigator.of(context).pop(),
+                        child: const Icon(Icons.arrow_back_rounded, color: Colors.white, size: 18),
                       ),
-                      child: const Icon(Icons.arrow_back, color: Colors.white, size: 18),
-                    ),
-                  ),
-                  const SizedBox(width: 12),
-                  const Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          'AUDIO CONTROLLER',
-                          style: TextStyle(
+                      const SizedBox(width: 12),
+                      const Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              'Audio Controller',
+                              style: TextStyle(
+                                color: Colors.white,
+                                fontSize: 14.5,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                            Text(
+                              'KernalLink Virtual Speaker • 48kHz',
+                              style: TextStyle(color: NeuColors.textSecondary, fontSize: 10),
+                            ),
+                          ],
+                        ),
+                      ),
+                      NeuWell(
+                        borderRadius: 14,
+                        lit: _conn.isConnected,
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                        child: Text(
+                          _conn.isConnected ? '$connType • $latencyText' : 'Offline',
+                          style: const TextStyle(
                             color: Colors.white,
-                            fontSize: 13,
-                            fontWeight: FontWeight.w900,
-                            letterSpacing: 1.5,
-                          ),
-                        ),
-                        SizedBox(height: 1),
-                        Text(
-                          'KERNALLINK VIRTUAL SPEAKER · 48KHZ',
-                          style: TextStyle(
-                            color: Color(0xFF71717A),
-                            fontSize: 8.5,
+                            fontSize: 10.5,
                             fontWeight: FontWeight.w600,
-                            letterSpacing: 0.6,
                           ),
                         ),
-                      ],
-                    ),
-                  ),
-                  Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFF141418),
-                      borderRadius: BorderRadius.circular(16),
-                      border: Border.all(color: const Color(0xFF27272A), width: 0.8),
-                    ),
-                    child: Text(
-                      '$connType · $latencyText',
-                      style: const TextStyle(
-                        color: Color(0xFFE4E4E7),
-                        fontSize: 9,
-                        fontWeight: FontWeight.w700,
                       ),
-                    ),
+                    ],
                   ),
-                ],
+                ),
               ),
-            ),
 
-            // Scrollable Content
-            Expanded(
-              child: SingleChildScrollView(
-                padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 14),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    // Visualizer & Master Stream Card
-                    Container(
-                      padding: const EdgeInsets.all(20),
-                      decoration: BoxDecoration(
-                        color: const Color(0xFF09090C),
-                        borderRadius: BorderRadius.circular(18),
-                        border: Border.all(
-                          color: isStreaming ? Colors.white : const Color(0xFF27272A),
-                          width: isStreaming ? 1.2 : 1.0,
-                        ),
-                      ),
-                      child: Column(
-                        children: [
-                          // Animated Visualizer Bars Simulation
-                          SizedBox(
-                            height: 48,
-                            child: Row(
-                              mainAxisAlignment: MainAxisAlignment.center,
-                              crossAxisAlignment: CrossAxisAlignment.end,
-                              children: List.generate(24, (i) {
-                                return AnimatedBuilder(
-                                  animation: _animCtrl,
-                                  builder: (context, _) {
-                                    final double phase = (i * 0.28);
-                                    final double v = isStreaming
-                                        ? (0.2 + 0.8 * ((_animCtrl.value + phase) % 1.0))
-                                        : 0.15;
-                                    return Container(
-                                      width: 4,
-                                      height: isStreaming ? (44 * v).clamp(4.0, 44.0) : 4,
-                                      margin: const EdgeInsets.symmetric(horizontal: 2),
-                                      decoration: BoxDecoration(
-                                        color: isStreaming ? Colors.white : const Color(0xFF27272A),
-                                        borderRadius: BorderRadius.circular(2),
-                                      ),
-                                    );
-                                  },
-                                );
-                              }),
-                            ),
-                          ),
-
-                          const SizedBox(height: 16),
-
-                          Text(
-                            !isStreaming
-                                ? 'AUDIO RELAY STANDBY'
-                                : (isSocketLive ? 'STREAMING LAPTOP AUDIO' : 'CONNECTING TO PC AUDIO...'),
-                            style: const TextStyle(
-                              color: Colors.white,
-                              fontSize: 14,
-                              fontWeight: FontWeight.w900,
-                              letterSpacing: 1.5,
-                            ),
-                          ),
-                          const SizedBox(height: 3),
-                          Text(
-                            !isStreaming
-                                ? 'Tap below to stream all laptop sound to this phone'
-                                : (isSocketLive
-                                    ? '48,000 Hz Stereo PCM · ${rxMb.toStringAsFixed(2)} MB Received'
-                                    : 'Ensure KernalLink Server is running (Port 8891)'),
-                            style: const TextStyle(color: Color(0xFF71717A), fontSize: 10),
-                          ),
-
-                          const SizedBox(height: 18),
-
-                          // Big Master Stream Toggle Button + Test Chime
-                          Row(
+              Expanded(
+                child: SingleChildScrollView(
+                  physics: const BouncingScrollPhysics(),
+                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      // Visualizer & Master Stream Card
+                      NeuEntrance(
+                        delayMs: 0,
+                        child: NeuCard(
+                          borderRadius: 24,
+                          highlighted: isStreaming,
+                          padding: const EdgeInsets.all(20),
+                          child: Column(
                             children: [
-                              Expanded(
-                                child: InkWell(
-                                  onTap: () {
-                                    HapticFeedback.heavyImpact();
-                                    if (isStreaming) {
-                                      _audio.stopStream();
-                                    } else {
-                                      _audio.startStream();
-                                    }
-                                  },
-                                  borderRadius: BorderRadius.circular(12),
-                                  child: Container(
-                                    padding: const EdgeInsets.symmetric(vertical: 13),
-                                    decoration: BoxDecoration(
-                                      color: isStreaming ? const Color(0xFF18181D) : Colors.white,
-                                      borderRadius: BorderRadius.circular(12),
-                                      border: isStreaming ? Border.all(color: const Color(0xFF3F3F46)) : null,
-                                    ),
-                                    alignment: Alignment.center,
-                                    child: Text(
-                                      isStreaming ? 'STOP AUDIO STREAM' : 'START AUDIO STREAM',
-                                      style: TextStyle(
-                                        color: isStreaming ? const Color(0xFFA1A1AA) : Colors.black,
-                                        fontSize: 11.5,
-                                        fontWeight: FontWeight.w900,
-                                        letterSpacing: 1.2,
-                                      ),
-                                    ),
+                              NeuWell(
+                                borderRadius: 16,
+                                lit: isStreaming,
+                                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                                child: SizedBox(
+                                  height: 44,
+                                  child: Row(
+                                    mainAxisAlignment: MainAxisAlignment.center,
+                                    crossAxisAlignment: CrossAxisAlignment.end,
+                                    children: List.generate(22, (i) {
+                                      return AnimatedBuilder(
+                                        animation: _animCtrl,
+                                        builder: (context, _) {
+                                          final double phase = i * 0.27;
+                                          final double v = isStreaming
+                                              ? (0.2 + 0.8 * ((_animCtrl.value + phase) % 1.0))
+                                              : 0.16;
+                                          return Container(
+                                            width: 4.5,
+                                            height: isStreaming ? (40 * v).clamp(5.0, 40.0) : 6,
+                                            margin: const EdgeInsets.symmetric(horizontal: 2.5),
+                                            decoration: BoxDecoration(
+                                              color: isStreaming
+                                                  ? Colors.white
+                                                  : Colors.white.withValues(alpha: 0.16),
+                                              borderRadius: BorderRadius.circular(3),
+                                            ),
+                                          );
+                                        },
+                                      );
+                                    }),
                                   ),
                                 ),
                               ),
-                              const SizedBox(width: 8),
-                              InkWell(
-                                onTap: () {
-                                  HapticFeedback.selectionClick();
-                                  _audio.triggerPcChime();
-                                },
-                                borderRadius: BorderRadius.circular(12),
-                                child: Container(
-                                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
-                                  decoration: BoxDecoration(
-                                    color: const Color(0xFF141418),
-                                    borderRadius: BorderRadius.circular(12),
-                                    border: Border.all(color: const Color(0xFF27272A)),
-                                  ),
-                                  child: const Text(
-                                    'TEST SOUND',
-                                    style: TextStyle(
-                                      color: Colors.white,
-                                      fontSize: 10,
-                                      fontWeight: FontWeight.w800,
-                                      letterSpacing: 0.8,
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ],
-                      ),
-                    ),
 
-                    const SizedBox(height: 18),
+                              const SizedBox(height: 16),
 
-                    // Windows Playback Output Target Section
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
-                        const Text(
-                          'WINDOWS AUDIO OUTPUT TARGET',
-                          style: TextStyle(
-                            color: Color(0xFF71717A),
-                            fontSize: 9.5,
-                            fontWeight: FontWeight.w700,
-                            letterSpacing: 1.5,
-                          ),
-                        ),
-                        Text(
-                          isSwitching ? 'SWITCHING...' : activeDev,
-                          style: TextStyle(
-                            color: isSwitching ? Colors.white : const Color(0xFFA1A1AA),
-                            fontSize: 9,
-                            fontWeight: FontWeight.w700,
-                          ),
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 10),
-
-                    // Mode 1: KernalLink Virtual Speaker (Phone Exclusive)
-                    InkWell(
-                      onTap: () {
-                        HapticFeedback.selectionClick();
-                        _audio.switchPcAudioDevice('virtual');
-                      },
-                      borderRadius: BorderRadius.circular(14),
-                      child: Container(
-                        padding: const EdgeInsets.all(15),
-                        decoration: BoxDecoration(
-                          color: const Color(0xFF0C0C0F),
-                          borderRadius: BorderRadius.circular(14),
-                          border: Border.all(
-                            color: isVirtualActive ? Colors.white : const Color(0xFF222226),
-                            width: isVirtualActive ? 1.4 : 1.0,
-                          ),
-                        ),
-                        child: Row(
-                          children: [
-                            Container(
-                              width: 40,
-                              height: 40,
-                              decoration: BoxDecoration(
-                                color: isVirtualActive ? Colors.white : const Color(0xFF16161A),
-                                borderRadius: BorderRadius.circular(10),
-                              ),
-                              child: Icon(
-                                Icons.headphones,
-                                color: isVirtualActive ? Colors.black : const Color(0xFFA1A1AA),
-                                size: 20,
-                              ),
-                            ),
-                            const SizedBox(width: 14),
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  const Text(
-                                    'KERNALLINK VIRTUAL SPEAKER',
-                                    style: TextStyle(
-                                      color: Colors.white,
-                                      fontSize: 11.5,
-                                      fontWeight: FontWeight.w900,
-                                      letterSpacing: 0.6,
-                                    ),
-                                  ),
-                                  const SizedBox(height: 2),
-                                  Text(
-                                    _audio.virtualAvailable
-                                        ? 'Routes all PC audio to phone only. Laptop physical speakers are muted.'
-                                        : 'Virtual Speaker endpoint not detected on PC.',
-                                    style: const TextStyle(color: Color(0xFF71717A), fontSize: 9.5),
-                                  ),
-                                ],
-                              ),
-                            ),
-                            if (isVirtualActive)
-                              Container(
-                                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
-                                decoration: BoxDecoration(
+                              Text(
+                                !isStreaming
+                                    ? 'Audio Relay Standby'
+                                    : (isSocketLive ? 'Streaming Laptop Audio' : 'Connecting to PC Audio...'),
+                                style: const TextStyle(
                                   color: Colors.white,
-                                  borderRadius: BorderRadius.circular(10),
-                                ),
-                                child: const Text(
-                                  'ACTIVE',
-                                  style: TextStyle(color: Colors.black, fontSize: 8.5, fontWeight: FontWeight.w900),
-                                ),
-                              ),
-                          ],
-                        ),
-                      ),
-                    ),
-
-                    const SizedBox(height: 8),
-
-                    // Mode 2: Laptop Speakers (Mirror)
-                    InkWell(
-                      onTap: () {
-                        HapticFeedback.selectionClick();
-                        _audio.switchPcAudioDevice('speakers');
-                      },
-                      borderRadius: BorderRadius.circular(14),
-                      child: Container(
-                        padding: const EdgeInsets.all(15),
-                        decoration: BoxDecoration(
-                          color: const Color(0xFF0C0C0F),
-                          borderRadius: BorderRadius.circular(14),
-                          border: Border.all(
-                            color: !isVirtualActive ? Colors.white : const Color(0xFF222226),
-                            width: !isVirtualActive ? 1.4 : 1.0,
-                          ),
-                        ),
-                        child: Row(
-                          children: [
-                            Container(
-                              width: 40,
-                              height: 40,
-                              decoration: BoxDecoration(
-                                color: !isVirtualActive ? Colors.white : const Color(0xFF16161A),
-                                borderRadius: BorderRadius.circular(10),
-                              ),
-                              child: Icon(
-                                Icons.speaker_group,
-                                color: !isVirtualActive ? Colors.black : const Color(0xFFA1A1AA),
-                                size: 20,
-                              ),
-                            ),
-                            const SizedBox(width: 14),
-                            const Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Text(
-                                    'LAPTOP SPEAKERS (SYSTEM MIRROR)',
-                                    style: TextStyle(
-                                      color: Colors.white,
-                                      fontSize: 11.5,
-                                      fontWeight: FontWeight.w900,
-                                      letterSpacing: 0.6,
-                                    ),
-                                  ),
-                                  SizedBox(height: 2),
-                                  Text(
-                                    'Sound plays on laptop physical speakers and streams to phone simultaneously.',
-                                    style: TextStyle(color: Color(0xFF71717A), fontSize: 9.5),
-                                  ),
-                                ],
-                              ),
-                            ),
-                            if (!isVirtualActive)
-                              Container(
-                                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
-                                decoration: BoxDecoration(
-                                  color: Colors.white,
-                                  borderRadius: BorderRadius.circular(10),
-                                ),
-                                child: const Text(
-                                  'ACTIVE',
-                                  style: TextStyle(color: Colors.black, fontSize: 8.5, fontWeight: FontWeight.w900),
-                                ),
-                              ),
-                          ],
-                        ),
-                      ),
-                    ),
-
-                    // Exact Detected Windows Output Devices List (for headphones or alternate outputs)
-                    if (_audio.pcDevices.isNotEmpty) ...[
-                      const SizedBox(height: 10),
-                      Wrap(
-                        spacing: 6,
-                        runSpacing: 6,
-                        children: _audio.pcDevices.map((d) {
-                          final String devName = (d['name'] ?? '').toString();
-                          final bool isDef = d['is_default'] == true;
-                          return InkWell(
-                            onTap: () {
-                              HapticFeedback.selectionClick();
-                              _audio.switchPcAudioDevice(devName);
-                            },
-                            borderRadius: BorderRadius.circular(8),
-                            child: Container(
-                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                              decoration: BoxDecoration(
-                                color: isDef ? Colors.white : const Color(0xFF121216),
-                                borderRadius: BorderRadius.circular(8),
-                                border: Border.all(
-                                  color: isDef ? Colors.white : const Color(0xFF27272A),
-                                ),
-                              ),
-                              child: Text(
-                                devName,
-                                style: TextStyle(
-                                  color: isDef ? Colors.black : const Color(0xFFA1A1AA),
-                                  fontSize: 9,
+                                  fontSize: 16,
                                   fontWeight: FontWeight.w700,
                                 ),
                               ),
+                              const SizedBox(height: 4),
+                              Text(
+                                !isStreaming
+                                    ? 'Tap Start to stream PC sound directly to this phone'
+                                    : (isSocketLive
+                                        ? '48,000 Hz Stereo PCM • ${rxMb.toStringAsFixed(2)} MB Received'
+                                        : 'Waiting for audio relay port 8891'),
+                                style: const TextStyle(color: NeuColors.textSecondary, fontSize: 11),
+                              ),
+
+                              const SizedBox(height: 18),
+
+                              Row(
+                                children: [
+                                  Expanded(
+                                    child: NeuButton(
+                                      borderRadius: 16,
+                                      highlighted: !isStreaming,
+                                      padding: const EdgeInsets.symmetric(vertical: 13),
+                                      onTap: () {
+                                        if (isStreaming) {
+                                          _audio.stopStream();
+                                        } else {
+                                          _audio.startStream();
+                                        }
+                                      },
+                                      child: Row(
+                                        mainAxisAlignment: MainAxisAlignment.center,
+                                        children: [
+                                          Icon(
+                                            isStreaming ? Icons.stop_rounded : Icons.play_arrow_rounded,
+                                            color: Colors.white,
+                                            size: 18,
+                                          ),
+                                          const SizedBox(width: 6),
+                                          Text(
+                                            isStreaming ? 'Stop Audio Stream' : 'Start Audio Stream',
+                                            style: const TextStyle(
+                                              color: Colors.white,
+                                              fontSize: 12.5,
+                                              fontWeight: FontWeight.w700,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 10),
+                                  NeuButton(
+                                    borderRadius: 16,
+                                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
+                                    onTap: () => _audio.triggerPcChime(),
+                                    child: const Text(
+                                      'Test Sound',
+                                      style: TextStyle(
+                                        color: Colors.white,
+                                        fontSize: 11.5,
+                                        fontWeight: FontWeight.w700,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+
+                      const SizedBox(height: 16),
+
+                      // Windows Playback Output Target
+                      Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 4),
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            const Text(
+                              'Windows Output Target',
+                              style: TextStyle(
+                                color: NeuColors.textSecondary,
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w600,
+                              ),
                             ),
-                          );
-                        }).toList(),
+                            Flexible(
+                              child: Text(
+                                isSwitching ? 'Switching...' : activeDev,
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
+                          ],
+                        ),
                       ),
-                    ],
+                      const SizedBox(height: 10),
 
-                    const SizedBox(height: 20),
-
-                    // Volume Controls Section
-                    const Text(
-                      'AUDIO MIXER & CONTROLS',
-                      style: TextStyle(
-                        color: Color(0xFF71717A),
-                        fontSize: 9.5,
-                        fontWeight: FontWeight.w700,
-                        letterSpacing: 1.5,
+                      NeuEntrance(
+                        delayMs: 60,
+                        child: NeuButton(
+                          borderRadius: 20,
+                          highlighted: isVirtualActive,
+                          padding: const EdgeInsets.all(14),
+                          onTap: () => _audio.switchPcAudioDevice('virtual'),
+                          child: Row(
+                            children: [
+                              NeuWell(
+                                borderRadius: 12,
+                                lit: isVirtualActive,
+                                padding: const EdgeInsets.all(10),
+                                child: const Icon(Icons.headphones_rounded, color: Colors.white, size: 20),
+                              ),
+                              const SizedBox(width: 12),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    const Text(
+                                      'KernalLink Virtual Speaker',
+                                      style: TextStyle(color: Colors.white, fontSize: 13.5, fontWeight: FontWeight.w700),
+                                    ),
+                                    const SizedBox(height: 2),
+                                    Text(
+                                      _audio.virtualAvailable
+                                          ? 'Routes PC sound to phone only (laptop muted)'
+                                          : 'Virtual Speaker endpoint not detected on PC',
+                                      style: const TextStyle(color: NeuColors.textSecondary, fontSize: 10.5),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              if (isVirtualActive)
+                                const NeuWell(
+                                  borderRadius: 10,
+                                  lit: true,
+                                  padding: EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                                  child: Text('Active', style: TextStyle(color: Colors.white, fontSize: 10, fontWeight: FontWeight.w700)),
+                                ),
+                            ],
+                          ),
+                        ),
                       ),
-                    ),
-                    const SizedBox(height: 10),
 
-                    // Phone Volume Slider Card
-                    Container(
-                      padding: const EdgeInsets.all(15),
-                      decoration: BoxDecoration(
-                        color: const Color(0xFF09090C),
-                        borderRadius: BorderRadius.circular(14),
-                        border: Border.all(color: const Color(0xFF222226)),
+                      const SizedBox(height: 10),
+
+                      NeuEntrance(
+                        delayMs: 100,
+                        child: NeuButton(
+                          borderRadius: 20,
+                          highlighted: !isVirtualActive && _conn.isConnected,
+                          padding: const EdgeInsets.all(14),
+                          onTap: () => _audio.switchPcAudioDevice('speakers'),
+                          child: Row(
+                            children: [
+                              NeuWell(
+                                borderRadius: 12,
+                                lit: !isVirtualActive && _conn.isConnected,
+                                padding: const EdgeInsets.all(10),
+                                child: const Icon(Icons.speaker_group_rounded, color: Colors.white, size: 20),
+                              ),
+                              const SizedBox(width: 12),
+                              const Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      'Laptop Speakers (System Mirror)',
+                                      style: TextStyle(color: Colors.white, fontSize: 13.5, fontWeight: FontWeight.w700),
+                                    ),
+                                    SizedBox(height: 2),
+                                    Text(
+                                      'Plays on laptop speakers & streams to phone',
+                                      style: TextStyle(color: NeuColors.textSecondary, fontSize: 10.5),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              if (!isVirtualActive && _conn.isConnected)
+                                const NeuWell(
+                                  borderRadius: 10,
+                                  lit: true,
+                                  padding: EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                                  child: Text('Active', style: TextStyle(color: Colors.white, fontSize: 10, fontWeight: FontWeight.w700)),
+                                ),
+                            ],
+                          ),
+                        ),
                       ),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Row(
-                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+
+                      if (_audio.pcDevices.isNotEmpty) ...[
+                        const SizedBox(height: 10),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          children: _audio.pcDevices.map((d) {
+                            final String devName = (d['name'] ?? '').toString();
+                            final bool isDef = d['is_default'] == true;
+                            return NeuButton(
+                              borderRadius: 12,
+                              highlighted: isDef,
+                              padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
+                              onTap: () => _audio.switchPcAudioDevice(devName),
+                              child: Text(
+                                devName,
+                                style: TextStyle(
+                                  color: isDef ? Colors.white : NeuColors.textSecondary,
+                                  fontSize: 10,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            );
+                          }).toList(),
+                        ),
+                      ],
+
+                      const SizedBox(height: 16),
+
+                      // Phone Volume Card
+                      NeuEntrance(
+                        delayMs: 140,
+                        child: NeuCard(
+                          borderRadius: 22,
+                          padding: const EdgeInsets.all(16),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Row(
+                                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                children: [
+                                  const Text(
+                                    'Phone Playback Volume',
+                                    style: TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.w700),
+                                  ),
+                                  Text(
+                                    '${(_audio.volume * 100).toInt()}%',
+                                    style: const TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.w700),
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 8),
+                              Row(
+                                children: [
+                                  NeuButton(
+                                    borderRadius: 12,
+                                    padding: const EdgeInsets.all(8),
+                                    onTap: () => _audio.toggleMute(),
+                                    child: Icon(
+                                      _audio.isMuted ? Icons.volume_off_rounded : Icons.volume_up_rounded,
+                                      color: Colors.white,
+                                      size: 18,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Expanded(
+                                    child: NeuSlider(
+                                      value: _audio.volume,
+                                      min: 0.0,
+                                      max: 1.0,
+                                      onChanged: (val) => _audio.setVolume(val),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+
+                      const SizedBox(height: 12),
+
+                      // PC Media Remote Strip
+                      NeuEntrance(
+                        delayMs: 180,
+                        child: NeuCard(
+                          borderRadius: 22,
+                          padding: const EdgeInsets.all(16),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
                               const Text(
-                                'PHONE PLAYBACK VOLUME',
-                                style: TextStyle(color: Colors.white, fontSize: 10.5, fontWeight: FontWeight.bold),
+                                'PC Media Remote',
+                                style: TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.w700),
                               ),
-                              Text(
-                                '${(_audio.volume * 100).toInt()}%',
-                                style: const TextStyle(color: Color(0xFFA1A1AA), fontSize: 10.5, fontWeight: FontWeight.bold),
-                              ),
-                            ],
-                          ),
-                          const SizedBox(height: 8),
-                          Row(
-                            children: [
-                              IconButton(
-                                onPressed: () {
-                                  HapticFeedback.selectionClick();
-                                  _audio.toggleMute();
-                                },
-                                icon: Icon(
-                                  _audio.isMuted ? Icons.volume_off : Icons.volume_up,
-                                  color: _audio.isMuted ? const Color(0xFF71717A) : Colors.white,
-                                  size: 20,
-                                ),
-                                padding: EdgeInsets.zero,
-                                constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
-                              ),
-                              Expanded(
-                                child: SliderTheme(
-                                  data: SliderTheme.of(context).copyWith(
-                                    trackHeight: 3,
-                                    activeTrackColor: Colors.white,
-                                    inactiveTrackColor: const Color(0xFF27272A),
-                                    thumbColor: Colors.white,
-                                    thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 6),
-                                  ),
-                                  child: Slider(
-                                    value: _audio.volume,
-                                    min: 0.0,
-                                    max: 1.0,
-                                    onChanged: (val) {
-                                      _audio.setVolume(val);
-                                    },
-                                  ),
-                                ),
+                              const SizedBox(height: 12),
+                              Row(
+                                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                children: [
+                                  _buildQuickBtn(icon: Icons.skip_previous_rounded, label: 'Prev', onTap: () => _triggerMedia('prev')),
+                                  _buildQuickBtn(icon: Icons.replay_10_rounded, label: '-10s', onTap: () => _triggerMedia('backward_10')),
+                                  _buildQuickBtn(icon: Icons.play_arrow_rounded, label: 'Play', highlighted: true, onTap: () => _triggerMedia('play_pause')),
+                                  _buildQuickBtn(icon: Icons.forward_10_rounded, label: '+10s', onTap: () => _triggerMedia('forward_10')),
+                                  _buildQuickBtn(icon: Icons.skip_next_rounded, label: 'Next', onTap: () => _triggerMedia('next')),
+                                ],
                               ),
                             ],
                           ),
-                        ],
+                        ),
                       ),
-                    ),
-
-                    const SizedBox(height: 10),
-
-                    // PC Media Remote Strip
-                    Container(
-                      padding: const EdgeInsets.all(14),
-                      decoration: BoxDecoration(
-                        color: const Color(0xFF09090C),
-                        borderRadius: BorderRadius.circular(14),
-                        border: Border.all(color: const Color(0xFF222226)),
-                      ),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          const Text(
-                            'PC MEDIA REMOTE',
-                            style: TextStyle(color: Colors.white, fontSize: 10.5, fontWeight: FontWeight.bold),
-                          ),
-                          const SizedBox(height: 12),
-                          Row(
-                            mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                            children: [
-                              _buildQuickBtn(icon: Icons.skip_previous, label: 'PREV', onTap: () => _triggerMedia('prev')),
-                              _buildQuickBtn(icon: Icons.replay_10, label: '-10S', onTap: () => _triggerMedia('backward_10')),
-                              _buildQuickBtn(icon: Icons.play_arrow, label: 'PLAY', isPrimary: true, onTap: () => _triggerMedia('play_pause')),
-                              _buildQuickBtn(icon: Icons.forward_10, label: '+10S', onTap: () => _triggerMedia('forward_10')),
-                              _buildQuickBtn(icon: Icons.skip_next, label: 'NEXT', onTap: () => _triggerMedia('next')),
-                            ],
-                          ),
-                        ],
-                      ),
-                    ),
-
-                    const SizedBox(height: 24),
-                  ],
+                    ],
+                  ),
                 ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );
@@ -609,34 +496,24 @@ class _AudioControllerScreenState extends State<AudioControllerScreen> with Sing
     required IconData icon,
     required String label,
     required VoidCallback onTap,
-    bool isPrimary = false,
+    bool highlighted = false,
   }) {
-    return InkWell(
+    return NeuButton(
+      width: 56,
+      height: 58,
+      borderRadius: 16,
+      highlighted: highlighted,
       onTap: onTap,
-      borderRadius: BorderRadius.circular(8),
-      child: Container(
-        width: 52,
-        height: 52,
-        decoration: BoxDecoration(
-          color: isPrimary ? Colors.white : const Color(0xFF141418),
-          borderRadius: BorderRadius.circular(8),
-          border: Border.all(color: isPrimary ? Colors.white : const Color(0xFF27272A)),
-        ),
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Icon(icon, color: isPrimary ? Colors.black : Colors.white, size: 20),
-            const SizedBox(height: 2),
-            Text(
-              label,
-              style: TextStyle(
-                color: isPrimary ? Colors.black : const Color(0xFF71717A),
-                fontSize: 8,
-                fontWeight: FontWeight.w800,
-              ),
-            ),
-          ],
-        ),
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          Icon(icon, color: Colors.white, size: 22),
+          const SizedBox(height: 3),
+          Text(
+            label,
+            style: const TextStyle(color: NeuColors.textSecondary, fontSize: 9.5, fontWeight: FontWeight.w600),
+          ),
+        ],
       ),
     );
   }

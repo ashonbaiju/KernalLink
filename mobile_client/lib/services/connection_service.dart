@@ -40,6 +40,26 @@ class ConnectionService extends ChangeNotifier {
 
   double sensitivity = 1.0;
   double deadzone = 0.08;
+  bool autoConnect = true;
+
+  // --- LIVE PC TELEMETRY ---
+  String? _pcHostname;
+  bool _pcHasBattery = false;
+  int? _pcBatteryPct;
+  bool _pcIsCharging = false;
+  bool _pcAcPower = true;
+  int? _pcBatteryHealth;
+  int _pcVolume = 72;
+  bool _pcMuted = false;
+
+  String get pcHostname => _pcHostname ?? _discoveredHostname ?? 'My Windows PC';
+  bool get pcHasBattery => _pcHasBattery;
+  int? get pcBatteryPct => _pcBatteryPct;
+  bool get pcIsCharging => _pcIsCharging;
+  bool get pcAcPower => _pcAcPower;
+  int? get pcBatteryHealth => _pcBatteryHealth;
+  int get pcVolume => _pcVolume;
+  bool get pcMuted => _pcMuted;
 
   // --- UDP AUTO-DISCOVERY ---
   RawDatagramSocket? _discoverySocket;
@@ -68,6 +88,7 @@ class ConnectionService extends ChangeNotifier {
       }
       sensitivity = prefs.getDouble('sensitivity') ?? 1.0;
       deadzone = prefs.getDouble('deadzone') ?? 0.08;
+      autoConnect = prefs.getBool('auto_connect') ?? true;
       notifyListeners();
     } catch (_) {}
 
@@ -184,6 +205,7 @@ class ConnectionService extends ChangeNotifier {
       await prefs.setStringList('recent_hosts', _recentHosts);
       await prefs.setDouble('sensitivity', sensitivity);
       await prefs.setDouble('deadzone', deadzone);
+      await prefs.setBool('auto_connect', autoConnect);
     } catch (_) {}
   }
 
@@ -321,6 +343,20 @@ class ConnectionService extends ChangeNotifier {
           notifyListeners();
         } else if (type == 'audio_status') {
           audioStatusNotifier.value = Map<String, dynamic>.from(data);
+          notifyListeners();
+        } else if (type == 'pc_telemetry') {
+          if (data['hostname'] is String && (data['hostname'] as String).isNotEmpty) {
+            _pcHostname = data['hostname'] as String;
+          }
+          _pcHasBattery = data['has_battery'] == true;
+          _pcBatteryPct = (data['battery_pct'] as num?)?.toInt();
+          _pcIsCharging = data['is_charging'] == true;
+          _pcAcPower = data['ac_online'] != false;
+          _pcBatteryHealth = (data['battery_health'] as num?)?.toInt();
+          if (data['volume'] is num) {
+            _pcVolume = (data['volume'] as num).toInt().clamp(0, 100);
+          }
+          _pcMuted = data['muted'] == true;
           notifyListeners();
         } else if (type == 'screen_stop_ack' || type == 'screen_disabled') {
           _isScreenStreaming = false;
@@ -510,6 +546,28 @@ class ConnectionService extends ChangeNotifier {
     sendPacket({
       'type': 'vdd_action',
       'action': action, // install, uninstall, enable, disable
+    });
+  }
+
+  void requestPcTelemetry() {
+    sendPacket({'type': 'get_pc_telemetry'});
+  }
+
+  void setPcVolume(int percent, {bool? mute}) {
+    _pcVolume = percent.clamp(0, 100);
+    if (mute != null) _pcMuted = mute;
+    notifyListeners();
+    sendPacket({
+      'type': 'set_system_volume',
+      'volume': _pcVolume,
+      'mute': ?mute,
+    });
+  }
+
+  void sendPowerAction(String action) {
+    sendPacket({
+      'type': 'power_action',
+      'action': action, // sleep, lock, restart, shutdown
     });
   }
 }

@@ -2,6 +2,7 @@ import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../services/connection_service.dart';
+import '../widgets/neumorphic.dart';
 import 'connection_dialog.dart';
 
 class DualMonitorScreen extends StatefulWidget {
@@ -801,38 +802,30 @@ class _DualMonitorScreenState extends State<DualMonitorScreen> {
     required bool selected,
     required VoidCallback onTap,
   }) {
-    return InkWell(
+    return NeuButton(
+      borderRadius: 14,
+      highlighted: selected,
+      padding: const EdgeInsets.symmetric(vertical: 9, horizontal: 6),
       onTap: onTap,
-      borderRadius: BorderRadius.circular(8),
-      child: Container(
-        padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 6),
-        decoration: BoxDecoration(
-          color: selected ? const Color(0xFF1E3A5F) : const Color(0xFF181822),
-          borderRadius: BorderRadius.circular(8),
-          border: Border.all(
-            color: selected ? const Color(0xFF3B82F6) : const Color(0xFF282836),
+      child: Column(
+        children: [
+          Text(
+            label,
+            style: TextStyle(
+              color: selected ? Colors.white : NeuColors.textSecondary,
+              fontSize: 10,
+              fontWeight: FontWeight.w700,
+            ),
           ),
-        ),
-        child: Column(
-          children: [
-            Text(
-              label,
-              style: TextStyle(
-                color: selected ? Colors.white : const Color(0xFFB0B0C0),
-                fontSize: 10,
-                fontWeight: FontWeight.bold,
-              ),
+          const SizedBox(height: 2),
+          Text(
+            sub,
+            style: const TextStyle(
+              color: NeuColors.textMuted,
+              fontSize: 8.5,
             ),
-            const SizedBox(height: 2),
-            Text(
-              sub,
-              style: TextStyle(
-                color: selected ? const Color(0xFF93C5FD) : const Color(0xFF6B7280),
-                fontSize: 8,
-              ),
-            ),
-          ],
-        ),
+          ),
+        ],
       ),
     );
   }
@@ -864,85 +857,71 @@ class _DualMonitorScreenState extends State<DualMonitorScreen> {
   Widget _buildDisplayLaunchHub() {
     final vdd = _conn.vddStatusNotifier.value;
     final bool vddInstalled = vdd['installed'] == true;
-    final String connType = _conn.address.startsWith('127.0.0.1') ? 'USB CABLE' : 'WI-FI';
+    final String connType = _conn.address.startsWith('127.0.0.1') ? 'USB' : 'Wi-Fi';
 
-    return SafeArea(
-      child: Container(
-        color: const Color(0xFF09090C),
+    return NeuBackground(
+      child: SafeArea(
         child: Column(
           children: [
-            // Top Bar
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-              decoration: const BoxDecoration(
-                border: Border(bottom: BorderSide(color: Color(0xFF1C1C24), width: 1.0)),
-              ),
-              child: Row(
-                children: [
-                  InkWell(
-                    onTap: () => Navigator.of(context).pop(),
-                    borderRadius: BorderRadius.circular(8),
-                    child: Container(
+            // Neumorphic Top Bar
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 10, 16, 6),
+              child: NeuCard(
+                borderRadius: 22,
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                child: Row(
+                  children: [
+                    NeuButton(
+                      borderRadius: 14,
                       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                      decoration: BoxDecoration(
-                        color: const Color(0xFF14141A),
-                        borderRadius: BorderRadius.circular(8),
-                        border: Border.all(color: const Color(0xFF27272A)),
-                      ),
+                      onTap: () => Navigator.of(context).pop(),
                       child: const Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          Icon(Icons.arrow_back, color: Color(0xFFCCCCCC), size: 14),
-                          SizedBox(width: 4),
-                          Text('EXIT', style: TextStyle(color: Color(0xFFCCCCCC), fontSize: 10, fontWeight: FontWeight.bold)),
+                          Icon(Icons.arrow_back_rounded, color: Colors.white, size: 15),
+                          SizedBox(width: 5),
+                          Text('Exit', style: TextStyle(color: Colors.white, fontSize: 11, fontWeight: FontWeight.w700)),
                         ],
                       ),
                     ),
-                  ),
-                  const SizedBox(width: 14),
-                  const Text(
-                    'DISPLAY STREAMING HUB',
-                    style: TextStyle(
-                      color: Colors.white,
-                      fontSize: 13,
-                      fontWeight: FontWeight.w900,
-                      letterSpacing: 1.2,
+                    const SizedBox(width: 14),
+                    const Text(
+                      'Display Streaming Hub',
+                      style: TextStyle(
+                        color: Colors.white,
+                        fontSize: 14,
+                        fontWeight: FontWeight.w700,
+                      ),
                     ),
-                  ),
-                  const Spacer(),
-                  Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFF14141A),
-                      borderRadius: BorderRadius.circular(12),
-                      border: Border.all(color: const Color(0xFF27272A)),
-                    ),
-                    child: Row(
-                      children: [
-                        Container(
-                          width: 6,
-                          height: 6,
-                          decoration: const BoxDecoration(
-                            color: Color(0xFF10B981),
-                            shape: BoxShape.circle,
+                    const Spacer(),
+                    NeuWell(
+                      borderRadius: 14,
+                      lit: true,
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                      child: Row(
+                        children: [
+                          Container(
+                            width: 6,
+                            height: 6,
+                            decoration: const BoxDecoration(color: Colors.white, shape: BoxShape.circle),
                           ),
-                        ),
-                        const SizedBox(width: 6),
-                        Text(
-                          '$connType  ·  ${_conn.latencyMs}ms',
-                          style: const TextStyle(color: Color(0xFFA1A1AA), fontSize: 9.5, fontWeight: FontWeight.bold),
-                        ),
-                      ],
+                          const SizedBox(width: 6),
+                          Text(
+                            '$connType • ${_conn.latencyMs}ms',
+                            style: const TextStyle(color: Colors.white, fontSize: 10, fontWeight: FontWeight.w600),
+                          ),
+                        ],
+                      ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
             ),
 
             // Content Area
             Expanded(
               child: SingleChildScrollView(
-                padding: const EdgeInsets.all(16),
+                padding: const EdgeInsets.fromLTRB(16, 8, 16, 14),
                 child: Row(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
@@ -953,199 +932,156 @@ class _DualMonitorScreenState extends State<DualMonitorScreen> {
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
                           const Text(
-                            'CHOOSE DISPLAY',
+                            'Choose Display',
                             style: TextStyle(
-                              color: Color(0xFF71717A),
-                              fontSize: 9.5,
-                              fontWeight: FontWeight.w800,
-                              letterSpacing: 1.2,
+                              color: NeuColors.textSecondary,
+                              fontSize: 11,
+                              fontWeight: FontWeight.w600,
                             ),
                           ),
                           const SizedBox(height: 8),
 
-                          // Option 1: Primary Screen (Mirror) - Zero Driver Required!
-                          InkWell(
-                            onTap: () {
-                              HapticFeedback.selectionClick();
-                              setState(() => _selectedMonitorIndex = 0);
-                            },
-                            borderRadius: BorderRadius.circular(12),
-                            child: Container(
-                              padding: const EdgeInsets.all(14),
-                              decoration: BoxDecoration(
-                                color: _selectedMonitorIndex == 0 ? const Color(0xFF182030) : const Color(0xFF121216),
-                                borderRadius: BorderRadius.circular(12),
-                                border: Border.all(
-                                  color: _selectedMonitorIndex == 0 ? Colors.white : const Color(0xFF27272A),
-                                  width: _selectedMonitorIndex == 0 ? 1.5 : 1.0,
+                          // Option 1: Primary Screen (Mirror)
+                          NeuButton(
+                            borderRadius: 18,
+                            highlighted: _selectedMonitorIndex == 0,
+                            padding: const EdgeInsets.all(14),
+                            onTap: () => setState(() => _selectedMonitorIndex = 0),
+                            child: Row(
+                              children: [
+                                Icon(
+                                  _selectedMonitorIndex == 0 ? Icons.radio_button_checked : Icons.radio_button_off,
+                                  color: _selectedMonitorIndex == 0 ? Colors.white : NeuColors.textMuted,
+                                  size: 18,
                                 ),
-                              ),
-                              child: Row(
-                                children: [
-                                  Icon(
-                                    _selectedMonitorIndex == 0 ? Icons.radio_button_checked : Icons.radio_button_off,
-                                    color: _selectedMonitorIndex == 0 ? Colors.white : const Color(0xFF71717A),
-                                    size: 18,
-                                  ),
-                                  const SizedBox(width: 12),
-                                  Expanded(
-                                    child: Column(
-                                      crossAxisAlignment: CrossAxisAlignment.start,
-                                      children: [
-                                        Row(
-                                          children: [
-                                            const Text(
-                                              'Display 1: Primary Screen (Mirror)',
-                                              style: TextStyle(color: Colors.white, fontSize: 12.5, fontWeight: FontWeight.w900),
+                                const SizedBox(width: 12),
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    children: [
+                                      Row(
+                                        children: [
+                                          const Text(
+                                            'Display 1: Primary (Mirror)',
+                                            style: TextStyle(color: Colors.white, fontSize: 12.5, fontWeight: FontWeight.w700),
+                                          ),
+                                          const SizedBox(width: 8),
+                                          NeuWell(
+                                            borderRadius: 8,
+                                            lit: true,
+                                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                                            child: const Text(
+                                              'No Driver',
+                                              style: TextStyle(color: Colors.white, fontSize: 8.5, fontWeight: FontWeight.w700),
                                             ),
-                                            const SizedBox(width: 8),
-                                            Container(
-                                              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                                              decoration: BoxDecoration(
-                                                color: const Color(0xFF064E3B),
-                                                borderRadius: BorderRadius.circular(4),
-                                              ),
-                                              child: const Text(
-                                                'NO DRIVER REQUIRED',
-                                                style: TextStyle(color: Color(0xFF34D399), fontSize: 8.5, fontWeight: FontWeight.w900),
-                                              ),
-                                            ),
-                                          ],
-                                        ),
-                                        const SizedBox(height: 3),
-                                        const Text(
-                                          'Mirrors PC main display via Desktop Duplication API with hardware GPU acceleration.',
-                                          style: TextStyle(color: Color(0xFF71717A), fontSize: 10),
-                                        ),
-                                      ],
-                                    ),
+                                          ),
+                                        ],
+                                      ),
+                                      const SizedBox(height: 3),
+                                      const Text(
+                                        'Mirrors main PC screen with hardware GPU capture.',
+                                        style: TextStyle(color: NeuColors.textSecondary, fontSize: 10),
+                                      ),
+                                    ],
                                   ),
-                                ],
-                              ),
-                            ),
-                          ),
-
-                          const SizedBox(height: 8),
-
-                          // Option 2: Virtual Extended Display (1600x720)
-                          InkWell(
-                            onTap: () {
-                              HapticFeedback.selectionClick();
-                              setState(() => _selectedMonitorIndex = 1);
-                            },
-                            borderRadius: BorderRadius.circular(12),
-                            child: Container(
-                              padding: const EdgeInsets.all(14),
-                              decoration: BoxDecoration(
-                                color: _selectedMonitorIndex > 0 ? const Color(0xFF182030) : const Color(0xFF121216),
-                                borderRadius: BorderRadius.circular(12),
-                                border: Border.all(
-                                  color: _selectedMonitorIndex > 0 ? Colors.white : const Color(0xFF27272A),
-                                  width: _selectedMonitorIndex > 0 ? 1.5 : 1.0,
                                 ),
-                              ),
-                              child: Row(
-                                children: [
-                                  Icon(
-                                    _selectedMonitorIndex > 0 ? Icons.radio_button_checked : Icons.radio_button_off,
-                                    color: _selectedMonitorIndex > 0 ? Colors.white : const Color(0xFF71717A),
-                                    size: 18,
-                                  ),
-                                  const SizedBox(width: 12),
-                                  Expanded(
-                                    child: Column(
-                                      crossAxisAlignment: CrossAxisAlignment.start,
-                                      children: [
-                                        Row(
-                                          children: [
-                                            const Text(
-                                              'Display 2: Virtual Extended Display',
-                                              style: TextStyle(color: Colors.white, fontSize: 12.5, fontWeight: FontWeight.w900),
-                                            ),
-                                            const SizedBox(width: 8),
-                                            Container(
-                                              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                                              decoration: BoxDecoration(
-                                                color: vddInstalled ? const Color(0xFF064E3B) : const Color(0xFF3B2710),
-                                                borderRadius: BorderRadius.circular(4),
-                                              ),
-                                              child: Text(
-                                                vddInstalled ? 'DRIVER READY' : 'DRIVER ON DEMAND',
-                                                style: TextStyle(
-                                                  color: vddInstalled ? const Color(0xFF34D399) : const Color(0xFFFBBF24),
-                                                  fontSize: 8.5,
-                                                  fontWeight: FontWeight.w900,
-                                                ),
-                                              ),
-                                            ),
-                                          ],
-                                        ),
-                                        const SizedBox(height: 3),
-                                        const Text(
-                                          'Independent 2nd Windows monitor (1600x720) matched to phone aspect ratio.',
-                                          style: TextStyle(color: Color(0xFF71717A), fontSize: 10),
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                ],
-                              ),
+                              ],
                             ),
                           ),
 
                           const SizedBox(height: 10),
 
-                          // Driver Notice / Install On-Demand Card
+                          // Option 2: Virtual Extended Display (1600x720)
+                          NeuButton(
+                            borderRadius: 18,
+                            highlighted: _selectedMonitorIndex > 0,
+                            padding: const EdgeInsets.all(14),
+                            onTap: () => setState(() => _selectedMonitorIndex = 1),
+                            child: Row(
+                              children: [
+                                Icon(
+                                  _selectedMonitorIndex > 0 ? Icons.radio_button_checked : Icons.radio_button_off,
+                                  color: _selectedMonitorIndex > 0 ? Colors.white : NeuColors.textMuted,
+                                  size: 18,
+                                ),
+                                const SizedBox(width: 12),
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    children: [
+                                      Row(
+                                        children: [
+                                          const Text(
+                                            'Display 2: Virtual Extended',
+                                            style: TextStyle(color: Colors.white, fontSize: 12.5, fontWeight: FontWeight.w700),
+                                          ),
+                                          const SizedBox(width: 8),
+                                          NeuWell(
+                                            borderRadius: 8,
+                                            lit: vddInstalled,
+                                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                                            child: Text(
+                                              vddInstalled ? 'Ready' : 'On Demand',
+                                              style: const TextStyle(color: Colors.white, fontSize: 8.5, fontWeight: FontWeight.w700),
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                      const SizedBox(height: 3),
+                                      const Text(
+                                        'Independent 2nd Windows display (1600x720).',
+                                        style: TextStyle(color: NeuColors.textSecondary, fontSize: 10),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+
+                          const SizedBox(height: 10),
+
                           if (!vddInstalled && _selectedMonitorIndex > 0)
-                            Container(
+                            NeuCard(
+                              borderRadius: 16,
+                              highlighted: true,
                               padding: const EdgeInsets.all(12),
-                              decoration: BoxDecoration(
-                                color: const Color(0xFF1E170E),
-                                borderRadius: BorderRadius.circular(10),
-                                border: Border.all(color: const Color(0xFFD97706).withAlpha(120)),
-                              ),
                               child: Column(
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
                                   const Row(
                                     children: [
-                                      Icon(Icons.info_outline, color: Color(0xFFFBBF24), size: 16),
+                                      Icon(Icons.info_outline_rounded, color: Colors.white, size: 16),
                                       SizedBox(width: 8),
                                       Text(
-                                        'DRIVER REQUIRED FOR EXTENDED 2ND MONITOR',
-                                        style: TextStyle(color: Color(0xFFFBBF24), fontSize: 10.5, fontWeight: FontWeight.w900),
+                                        'Driver Required for 2nd Monitor',
+                                        style: TextStyle(color: Colors.white, fontSize: 11, fontWeight: FontWeight.w700),
                                       ),
                                     ],
                                   ),
-                                  const SizedBox(height: 5),
+                                  const SizedBox(height: 4),
                                   const Text(
-                                    'Windows requires the Virtual Display Driver (IddCx) so your GPU detects a second screen. You can stream Display 1 (Mirror) with zero drivers, or click below to install.',
-                                    style: TextStyle(color: Color(0xFFD4D4D8), fontSize: 9.5),
+                                    'Stream Display 1 with zero drivers, or install the Virtual Display Driver on PC below.',
+                                    style: TextStyle(color: NeuColors.textSecondary, fontSize: 9.5),
                                   ),
                                   const SizedBox(height: 8),
-                                  InkWell(
+                                  NeuButton(
+                                    borderRadius: 12,
+                                    highlighted: true,
+                                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
                                     onTap: () {
-                                      HapticFeedback.heavyImpact();
                                       _conn.controlVirtualDisplay('install');
                                       _conn.setWindowsDisplayMode('extend');
                                       ScaffoldMessenger.of(context).showSnackBar(
                                         const SnackBar(
                                           content: Text('Installing driver on PC... Click "Yes" on Windows prompt!'),
-                                          backgroundColor: Color(0xFF1E3A2E),
+                                          backgroundColor: Color(0xFF141418),
                                         ),
                                       );
                                     },
-                                    borderRadius: BorderRadius.circular(6),
-                                    child: Container(
-                                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
-                                      decoration: BoxDecoration(
-                                        color: const Color(0xFF10B981),
-                                        borderRadius: BorderRadius.circular(6),
-                                      ),
-                                      child: const Text(
-                                        'INSTALL VIRTUAL DISPLAY DRIVER ON PC',
-                                        style: TextStyle(color: Colors.black, fontSize: 10, fontWeight: FontWeight.w900),
-                                      ),
+                                    child: const Text(
+                                      'Install Virtual Display Driver',
+                                      style: TextStyle(color: Colors.white, fontSize: 10.5, fontWeight: FontWeight.w700),
                                     ),
                                   ),
                                 ],
@@ -1164,41 +1100,39 @@ class _DualMonitorScreenState extends State<DualMonitorScreen> {
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
                           const Text(
-                            'STREAM PERFORMANCE',
+                            'Stream Performance',
                             style: TextStyle(
-                              color: Color(0xFF71717A),
-                              fontSize: 9.5,
-                              fontWeight: FontWeight.w800,
-                              letterSpacing: 1.2,
+                              color: NeuColors.textSecondary,
+                              fontSize: 11,
+                              fontWeight: FontWeight.w600,
                             ),
                           ),
                           const SizedBox(height: 8),
 
-                          // FPS Row
                           Row(
                             children: [
                               Expanded(
                                 child: _buildChoiceChip(
                                   label: '60 FPS',
-                                  sub: 'Native (Best)',
+                                  sub: 'Native',
                                   selected: _fps == 60,
                                   onTap: () => setState(() => _fps = 60),
                                 ),
                               ),
-                              const SizedBox(width: 6),
+                              const SizedBox(width: 8),
                               Expanded(
                                 child: _buildChoiceChip(
                                   label: '120 FPS',
-                                  sub: 'Pro Gaming',
+                                  sub: 'Pro',
                                   selected: _fps == 120,
                                   onTap: () => setState(() => _fps = 120),
                                 ),
                               ),
-                              const SizedBox(width: 6),
+                              const SizedBox(width: 8),
                               Expanded(
                                 child: _buildChoiceChip(
                                   label: '30 FPS',
-                                  sub: 'Eco Mode',
+                                  sub: 'Eco',
                                   selected: _fps == 30,
                                   onTap: () => setState(() => _fps = 30),
                                 ),
@@ -1206,26 +1140,25 @@ class _DualMonitorScreenState extends State<DualMonitorScreen> {
                             ],
                           ),
 
-                          const SizedBox(height: 8),
+                          const SizedBox(height: 10),
 
-                          // Quality & Fit Row
                           Row(
                             children: [
                               Expanded(
                                 child: _buildChoiceChip(
-                                  label: _quality == 80 ? '80% BALANCED' : '100% ULTRA',
-                                  sub: 'Stream Quality',
+                                  label: _quality == 80 ? '80% Balanced' : '100% Ultra',
+                                  sub: 'Quality',
                                   selected: true,
                                   onTap: () {
                                     setState(() => _quality = (_quality == 80 ? 100 : 80));
                                   },
                                 ),
                               ),
-                              const SizedBox(width: 6),
+                              const SizedBox(width: 8),
                               Expanded(
                                 child: _buildChoiceChip(
-                                  label: _boxFit == BoxFit.fill ? 'FULL SCREEN' : 'FIT ASPECT',
-                                  sub: 'Screen Scaling',
+                                  label: _boxFit == BoxFit.fill ? 'Full Screen' : 'Fit Aspect',
+                                  sub: 'Scaling',
                                   selected: true,
                                   onTap: () {
                                     setState(() => _boxFit = (_boxFit == BoxFit.fill ? BoxFit.contain : BoxFit.fill));
@@ -1237,43 +1170,25 @@ class _DualMonitorScreenState extends State<DualMonitorScreen> {
 
                           const SizedBox(height: 18),
 
-                          // BIG START DISPLAY STREAM BUTTON
-                          InkWell(
-                            onTap: () {
-                              HapticFeedback.heavyImpact();
-                              _startStream();
-                            },
-                            borderRadius: BorderRadius.circular(12),
-                            child: Container(
-                              padding: const EdgeInsets.symmetric(vertical: 14),
-                              decoration: BoxDecoration(
-                                color: Colors.white,
-                                borderRadius: BorderRadius.circular(12),
-                                boxShadow: const [
-                                  BoxShadow(
-                                    color: Colors.white24,
-                                    blurRadius: 12,
-                                    spreadRadius: 1,
+                          NeuButton(
+                            borderRadius: 18,
+                            highlighted: true,
+                            padding: const EdgeInsets.symmetric(vertical: 14),
+                            onTap: _startStream,
+                            child: const Row(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              children: [
+                                Icon(Icons.play_arrow_rounded, color: Colors.white, size: 20),
+                                SizedBox(width: 8),
+                                Text(
+                                  'Start Display Stream',
+                                  style: TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 12.5,
+                                    fontWeight: FontWeight.w700,
                                   ),
-                                ],
-                              ),
-                              alignment: Alignment.center,
-                              child: const Row(
-                                mainAxisAlignment: MainAxisAlignment.center,
-                                children: [
-                                  Icon(Icons.play_arrow, color: Colors.black, size: 20),
-                                  SizedBox(width: 8),
-                                  Text(
-                                    'START DISPLAY STREAM',
-                                    style: TextStyle(
-                                      color: Colors.black,
-                                      fontSize: 12,
-                                      fontWeight: FontWeight.w900,
-                                      letterSpacing: 1.0,
-                                    ),
-                                  ),
-                                ],
-                              ),
+                                ),
+                              ],
                             ),
                           ),
                         ],
@@ -1296,48 +1211,59 @@ class _DualMonitorScreenState extends State<DualMonitorScreen> {
     if (!isConn) {
       return Scaffold(
         backgroundColor: Colors.black,
-        body: Center(
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              const Icon(Icons.wifi_off, color: Color(0xFFEF4444), size: 48),
-              const SizedBox(height: 12),
-              const Text(
-                'NOT CONNECTED TO PC',
-                style: TextStyle(color: Colors.white, fontSize: 14, fontWeight: FontWeight.bold, letterSpacing: 1.0),
-              ),
-              const SizedBox(height: 6),
-              const Text(
-                'Please connect to PC via USB Cable or Wi-Fi to view display',
-                style: TextStyle(color: Color(0xFF888899), fontSize: 11),
-              ),
-              const SizedBox(height: 16),
-              Row(
-                mainAxisAlignment: MainAxisAlignment.center,
+        body: NeuBackground(
+          child: Center(
+            child: NeuCard(
+              borderRadius: 24,
+              padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 24),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
                 children: [
-                  ElevatedButton.icon(
-                    onPressed: () {
-                      showDialog(
-                        context: context,
-                        builder: (_) => const ConnectionDialog(),
-                      );
-                    },
-                    icon: const Icon(Icons.link, size: 16),
-                    label: const Text('CONNECT TO PC'),
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: const Color(0xFF10B981),
-                      foregroundColor: Colors.white,
-                    ),
+                  const Icon(Icons.wifi_off_rounded, color: Colors.white, size: 42),
+                  const SizedBox(height: 12),
+                  const Text(
+                    'Not Connected to PC',
+                    style: TextStyle(color: Colors.white, fontSize: 15, fontWeight: FontWeight.w700),
                   ),
-                  const SizedBox(width: 10),
-                  OutlinedButton.icon(
-                    onPressed: () => Navigator.of(context).pop(),
-                    icon: const Icon(Icons.arrow_back, size: 16, color: Colors.white),
-                    label: const Text('BACK', style: TextStyle(color: Colors.white)),
+                  const SizedBox(height: 4),
+                  const Text(
+                    'Connect via USB Cable or Wi-Fi to start external display',
+                    style: TextStyle(color: NeuColors.textSecondary, fontSize: 11),
+                  ),
+                  const SizedBox(height: 18),
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      NeuButton(
+                        borderRadius: 14,
+                        highlighted: true,
+                        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+                        onTap: () {
+                          showDialog(
+                            context: context,
+                            builder: (_) => const ConnectionDialog(),
+                          );
+                        },
+                        child: const Row(
+                          children: [
+                            Icon(Icons.link_rounded, color: Colors.white, size: 16),
+                            SizedBox(width: 6),
+                            Text('Connect to PC', style: TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.w700)),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      NeuButton(
+                        borderRadius: 14,
+                        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+                        onTap: () => Navigator.of(context).pop(),
+                        child: const Text('Back', style: TextStyle(color: NeuColors.textSecondary, fontSize: 12, fontWeight: FontWeight.w600)),
+                      ),
+                    ],
                   ),
                 ],
               ),
-            ],
+            ),
           ),
         ),
       );

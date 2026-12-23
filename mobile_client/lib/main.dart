@@ -6,8 +6,10 @@ import 'screens/home_screen.dart';
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await ConnectionService().init();
-  // Auto-connect to last saved address (defaults to 127.0.0.1:8889 USB ADB)
-  ConnectionService().connect(ConnectionService().address);
+  // Silently attempt background auto-connect while loading directly into the Menu hub
+  if (ConnectionService().autoConnect) {
+    ConnectionService().connect(ConnectionService().address);
+  }
 
   // Allow portrait and landscape by default on Home Screen
   SystemChrome.setPreferredOrientations([
