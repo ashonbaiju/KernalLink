@@ -29,9 +29,13 @@ class MainActivity : FlutterActivity() {
     private var clientSocket: Socket? = null
     private var currentVolume = 1.0f
     private var focusRequest: AudioFocusRequest? = null
+    private var truckBridge: TruckHardwareBridge? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        truckBridge = TruckHardwareBridge(this).also {
+            it.register(flutterEngine.dartExecutor.binaryMessenger)
+        }
 
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL).setMethodCallHandler { call, result ->
             when (call.method) {
@@ -293,6 +297,8 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        truckBridge?.release()
+        truckBridge = null
         stopAudioStream()
         super.onDestroy()
     }

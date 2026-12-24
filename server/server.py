@@ -13,6 +13,10 @@ import threading
 import math
 import struct
 import ctypes
+import csv
+import io
+import uuid
+import time
 from ctypes import wintypes
 from pathlib import Path
 
@@ -57,6 +61,253 @@ BUTTON_FLAG_TO_NAMES = {
 }
 BUTTON_MAP = {name: flag for flag, names in BUTTON_FLAG_TO_NAMES.items() for name in names}
 
+_VIRTUAL_ADAPTER_KEYWORDS = (
+    "virtual",
+    "virtualbox",
+    "vmware",
+    "hyper-v",
+    "vethernet",
+    "tap-",
+    "tap ",
+    "wintun",
+    "openvpn",
+    "tunnel",
+    "tun",
+    "wireguard",
+    "zerotier",
+    "loopback",
+    "bluetooth",
+    "teredo",
+    "isatap",
+    "miniport",
+    "kernel debug",
+    "wan ",
+)
+
+
+def _enable_shutdown_privilege() -> bool:
+    """Enables SeShutdownPrivilege on the current 64-bit/32-bit process token."""
+    if sys.platform != "win32":
+        return False
+    try:
+        class LUID(ctypes.Structure):
+            _fields_ = [("LowPart", wintypes.DWORD), ("HighPart", wintypes.LONG)]
+
+        class LUID_AND_ATTRIBUTES(ctypes.Structure):
+            _fields_ = [("Luid", LUID), ("Attributes", wintypes.DWORD)]
+
+        class TOKEN_PRIVILEGES(ctypes.Structure):
+            _fields_ = [("PrivilegeCount", wintypes.DWORD), ("Privileges", LUID_AND_ATTRIBUTES * 1)]
+
+        adv = ctypes.WinDLL("advapi32", use_last_error=True)
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.GetCurrentProcess.restype = wintypes.HANDLE
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        adv.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+        adv.OpenProcessToken.restype = wintypes.BOOL
+        adv.LookupPrivilegeValueW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.POINTER(LUID)]
+        adv.LookupPrivilegeValueW.restype = wintypes.BOOL
+        adv.AdjustTokenPrivileges.argtypes = [
+            wintypes.HANDLE,
+            wintypes.BOOL,
+            ctypes.POINTER(TOKEN_PRIVILEGES),
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        ]
+        adv.AdjustTokenPrivileges.restype = wintypes.BOOL
+
+        token = wintypes.HANDLE()
+        # TOKEN_ADJUST_PRIVILEGES (0x20) | TOKEN_QUERY (0x08)
+        if not adv.OpenProcessToken(k32.GetCurrentProcess(), 0x0028, ctypes.byref(token)):
+            return False
+        try:
+            luid = LUID()
+            if not adv.LookupPrivilegeValueW(None, "SeShutdownPrivilege", ctypes.byref(luid)):
+                return False
+            tp = TOKEN_PRIVILEGES(1, (LUID_AND_ATTRIBUTES(luid, 0x00000002),))
+            ctypes.set_last_error(0)
+            ok = adv.AdjustTokenPrivileges(token, False, ctypes.byref(tp), 0, None, None)
+            err = ctypes.get_last_error()
+            return bool(ok) and err == 0
+        finally:
+            k32.CloseHandle(token)
+    except Exception:
+        return False
+
+
+def _arm_wake_adapters_async():
+    """Attempts to enable wake capability on programmable Wi-Fi/Ethernet NICs when elevated."""
+    if sys.platform != "win32":
+        return
+    try:
+        res = subprocess.run(
+            ["powercfg", "-devicequery", "wake_programmable"],
+            capture_output=True,
+            text=True,
+            timeout=4,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        if res.returncode != 0:
+            return
+        for raw_line in res.stdout.splitlines():
+            name = raw_line.strip()
+            if not name or name.upper() == "NONE":
+                continue
+            low = name.lower()
+            if any(k in low for k in _VIRTUAL_ADAPTER_KEYWORDS):
+                continue
+            if any(k in low for k in ("wi-fi", "wifi", "wireless", "ethernet", "gbe", "realtek", "intel")):
+                subprocess.run(
+                    ["powercfg", "-deviceenablewake", name],
+                    capture_output=True,
+                    timeout=3,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+    except Exception:
+        pass
+
+
+class _BrightnessController:
+    """
+    Persistent in-process Windows WMI COM brightness controller (~11ms updates)
+    using a latest-wins background worker so dragging the mobile slider updates smoothly.
+    """
+
+    def __init__(self):
+        self.level = 80
+        self.supported = True
+        self._lock = threading.Lock()
+        self._pending = None
+        self._last_set_ts = 0.0
+        self._last_read_ts = 0.0
+        self._event = threading.Event()
+        self._svc = None
+        self._method_obj = None
+        self._in_params = None
+        if sys.platform == "win32":
+            threading.Thread(target=self._worker_loop, daemon=True).start()
+
+    def _connect_wmi(self):
+        import win32com.client
+        loc = win32com.client.Dispatch("WbemScripting.SWbemLocator")
+        self._svc = loc.ConnectServer(".", r"root\WMI")
+        methods = list(self._svc.ExecQuery("SELECT * FROM WmiMonitorBrightnessMethods"))
+        if methods:
+            self._method_obj = methods[0]
+            meth_def = self._method_obj.Methods_("WmiSetBrightness")
+            self._in_params = meth_def.InParameters.SpawnInstance_()
+            self._in_params.Properties_.Item("Timeout").Value = 1
+            self.supported = True
+        else:
+            self._method_obj = None
+            self._in_params = None
+            self.supported = False
+
+    def _read_wmi_brightness(self):
+        if self._svc is None:
+            self._connect_wmi()
+        if self._svc is None:
+            return
+        rows = list(self._svc.ExecQuery("SELECT CurrentBrightness FROM WmiMonitorBrightness"))
+        if rows:
+            val = rows[0].CurrentBrightness
+            if val is not None:
+                self.level = max(0, min(100, int(val)))
+                self.supported = True
+        else:
+            self.supported = False
+
+    def _write_wmi_brightness(self, pct: int):
+        if self._method_obj is None or self._in_params is None:
+            self._connect_wmi()
+        if self._method_obj is not None and self._in_params is not None:
+            self._in_params.Properties_.Item("Brightness").Value = int(pct)
+            self._method_obj.ExecMethod_("WmiSetBrightness", self._in_params)
+            self.supported = True
+
+    def _worker_loop(self):
+        try:
+            import pythoncom
+            pythoncom.CoInitialize()
+        except Exception:
+            pass
+
+        try:
+            self._connect_wmi()
+            self._read_wmi_brightness()
+            self._last_read_ts = time.monotonic()
+        except Exception:
+            self._svc = None
+            self._method_obj = None
+
+        while True:
+            self._event.wait(timeout=2.0)
+            self._event.clear()
+
+            while True:
+                with self._lock:
+                    target = self._pending
+                    self._pending = None
+                if target is None:
+                    break
+                try:
+                    self._write_wmi_brightness(target)
+                except Exception:
+                    # Reconnect COM handle once (e.g. after Windows wakes from Sleep)
+                    try:
+                        self._connect_wmi()
+                        self._write_wmi_brightness(target)
+                    except Exception:
+                        self._svc = None
+                        self._method_obj = None
+                        self._apply_ddc_fallback(target)
+
+            # Periodically sync external Windows Fn brightness hotkeys when idle
+            now = time.monotonic()
+            if (now - self._last_set_ts) > 2.0 and (now - self._last_read_ts) > 2.0:
+                self._last_read_ts = now
+                try:
+                    self._read_wmi_brightness()
+                except Exception:
+                    self._svc = None
+
+    def _apply_ddc_fallback(self, pct: int):
+        """Optional external monitor DDC/CI fallback when WmiMonitorBrightnessMethods is unavailable."""
+        try:
+            class _PHYS_MON(ctypes.Structure):
+                _fields_ = [("hPhysicalMonitor", wintypes.HANDLE), ("szPhysicalMonitorDescription", wintypes.WCHAR * 128)]
+
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            dxva2 = ctypes.WinDLL("dxva2", use_last_error=True)
+            hmon = user32.MonitorFromPoint(wintypes.POINT(0, 0), 1)
+            cnt = wintypes.DWORD(0)
+            if not dxva2.GetNumberOfPhysicalMonitorsFromHMONITOR(hmon, ctypes.byref(cnt)) or cnt.value == 0:
+                return
+            arr = (_PHYS_MON * cnt.value)()
+            if not dxva2.GetPhysicalMonitorsFromHMONITOR(hmon, cnt.value, arr):
+                return
+            try:
+                lo, cur, hi = wintypes.DWORD(), wintypes.DWORD(), wintypes.DWORD()
+                for m in arr:
+                    if dxva2.GetMonitorBrightness(m.hPhysicalMonitor, ctypes.byref(lo), ctypes.byref(cur), ctypes.byref(hi)):
+                        span = max(1, hi.value - lo.value)
+                        target = int(lo.value + (pct / 100.0) * span)
+                        if dxva2.SetMonitorBrightness(m.hPhysicalMonitor, target):
+                            self.supported = True
+            finally:
+                dxva2.DestroyPhysicalMonitors(cnt.value, arr)
+        except Exception:
+            pass
+
+    def set_level(self, percent: int):
+        pct = max(0, min(100, int(percent)))
+        with self._lock:
+            self.level = pct
+            self._pending = pct
+            self._last_set_ts = time.monotonic()
+        self._event.set()
+
 
 class TouchServer:
     def __init__(self):
@@ -80,38 +331,151 @@ class TouchServer:
         self.audio_relay.on_device_changed = self._on_external_audio_change
         # Initialize virtual Xbox 360 controller immediately so RDR2 and Windows games detect it continuously
         self.get_or_create_gamepad()
-        # Cached battery health % (queried once in background)
-        self._battery_health = None
-        threading.Thread(target=self._probe_battery_health, daemon=True).start()
+        # Persistent WMI COM brightness controller + physical MAC addresses for Wake-on-LAN
+        self.brightness_ctrl = _BrightnessController()
+        self._mac_addresses = self._detect_mac_addresses()
+        threading.Thread(target=_arm_wake_adapters_async, daemon=True).start()
 
-    def _probe_battery_health(self):
-        """Probes Windows battery design vs full charged capacity once at startup."""
-        if sys.platform != "win32":
-            return
+    def _detect_mac_addresses(self) -> list:
+        """Returns physical Wi-Fi/Ethernet MAC addresses via getmac, active links prioritized first."""
+        active_macs = []
+        idle_macs = []
         try:
-            ps = (
-                "$b = Get-CimInstance -Namespace root\\wmi -ClassName BatteryStaticData -ErrorAction SilentlyContinue | Select-Object -First 1; "
-                "$f = Get-CimInstance -Namespace root\\wmi -ClassName BatteryFullChargedCapacity -ErrorAction SilentlyContinue | Select-Object -First 1; "
-                "if ($b -and $f -and $b.DesignedCapacity -gt 0) { "
-                "[math]::Min(100, [math]::Round(($f.FullChargedCapacity / $b.DesignedCapacity) * 100)) "
-                "}"
-            )
-            flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
-            res = subprocess.run(
-                ["powershell", "-NoProfile", "-Command", ps],
-                capture_output=True,
-                text=True,
-                timeout=6,
-                creationflags=flags,
-            )
-            out = res.stdout.strip()
-            if out.isdigit():
-                self._battery_health = max(0, min(100, int(out)))
+            if sys.platform == "win32":
+                res = subprocess.run(
+                    ["getmac", "/v", "/fo", "csv"],
+                    capture_output=True,
+                    text=True,
+                    timeout=4,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+                rows = list(csv.reader(io.StringIO(res.stdout)))
+                for row in rows[1:]:
+                    if len(row) < 4:
+                        continue
+                    conn_name, adapter_desc, raw_mac, transport = row[0], row[1], row[2], row[3]
+                    combined = f"{conn_name} {adapter_desc}".lower()
+                    if any(k in combined for k in _VIRTUAL_ADAPTER_KEYWORDS):
+                        continue
+                    mac = raw_mac.strip().replace("-", ":").upper()
+                    if len(mac) != 17 or mac == "00:00:00:00:00:00" or mac == "N/A":
+                        continue
+                    is_active = ("disconnected" not in transport.lower()) and ("n/a" not in transport.lower())
+                    target_list = active_macs if is_active else idle_macs
+                    if mac not in active_macs and mac not in idle_macs:
+                        target_list.append(mac)
+            macs = active_macs + idle_macs
+            if not macs:
+                node = uuid.getnode()
+                mac = ":".join(f"{(node >> shift) & 0xFF:02X}" for shift in range(40, -1, -8))
+                if mac != "00:00:00:00:00:00":
+                    macs.append(mac)
+            return macs
+        except Exception:
+            return []
+
+    def prepare_for_power_action(self):
+        """Releases display/audio/gamepad capture handles cleanly before Sleep/Restart/Shutdown."""
+        try:
+            self.stop_all_screen_sessions()
         except Exception:
             pass
+        try:
+            self.audio_relay.stop()
+        except Exception:
+            pass
+        try:
+            self.release_gamepad()
+        except Exception:
+            pass
+        if self.monitor_mode_enabled:
+            self.monitor_mode_enabled = False
+            try:
+                screen_streamer.switch_display_mode("internal")
+            except Exception:
+                pass
+        if sys.platform == "win32":
+            try:
+                k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                k32.SetThreadExecutionState.argtypes = [wintypes.DWORD]
+                k32.SetThreadExecutionState.restype = wintypes.DWORD
+                # Clear any lingering system/display stay-awake flags before sleep
+                k32.SetThreadExecutionState(0x80000000)
+            except Exception:
+                pass
+
+    def execute_power_action(self, act: str):
+        """Executes Windows 11-safe Lock, Sleep, Wake, Display Off, Restart, or Shutdown."""
+        if sys.platform != "win32":
+            return
+
+        if act == "lock":
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            user32.LockWorkStation.restype = wintypes.BOOL
+            if not user32.LockWorkStation():
+                rundll = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "rundll32.exe")
+                subprocess.Popen([rundll, "user32.dll,LockWorkStation"], creationflags=subprocess.CREATE_NO_WINDOW)
+            return
+
+        if act == "display_off":
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            # HWND_BROADCAST=0xFFFF, WM_SYSCOMMAND=0x0112, SC_MONITORPOWER=0xF170, POWER_OFF=2
+            user32.SendNotifyMessageW(wintypes.HWND(0xFFFF), 0x0112, 0xF170, 2)
+            return
+
+        if act == "wake":
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            k32.SetThreadExecutionState.argtypes = [wintypes.DWORD]
+            # Pulse ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED briefly, then revert to ES_CONTINUOUS
+            k32.SetThreadExecutionState(0x80000003)
+            user32.SendNotifyMessageW(wintypes.HWND(0xFFFF), 0x0112, 0xF170, -1)
+            self.input_handler.mouse_move_relative(1, 0)
+            self.input_handler.mouse_move_relative(-1, 0)
+            time.sleep(0.4)
+            k32.SetThreadExecutionState(0x80000000)
+            return
+
+        if act == "sleep":
+            self.prepare_for_power_action()
+            _enable_shutdown_privilege()
+            powrprof = ctypes.WinDLL("powrprof", use_last_error=True)
+            powrprof.SetSuspendState.argtypes = [wintypes.BOOLEAN, wintypes.BOOLEAN, wintypes.BOOLEAN]
+            powrprof.SetSuspendState.restype = wintypes.BOOLEAN
+            ctypes.set_last_error(0)
+            # Graceful sleep: Hibernate=0, ForceCritical=0, DisableWakeEvent=0
+            ok = powrprof.SetSuspendState(0, 0, 0)
+            if not ok:
+                err = ctypes.get_last_error()
+                print(f"[!] SetSuspendState(0, 0, 0) returned FALSE (winerr={err})", flush=True)
+            return
+
+        if act in ("restart", "shutdown"):
+            self.prepare_for_power_action()
+            _enable_shutdown_privilege()
+            shutdown_exe = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "shutdown.exe")
+            flag = "/r" if act == "restart" else "/s"
+            try:
+                proc = subprocess.run(
+                    [shutdown_exe, flag, "/f", "/t", "0"],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+                if proc.returncode == 0:
+                    return
+            except Exception:
+                pass
+            # Direct Win32 ExitWindowsEx fallback (EWX_REBOOT=0x2 | EWX_POWEROFF=0x8 | EWX_FORCEIFHUNG=0x10)
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            user32.ExitWindowsEx.argtypes = [wintypes.UINT, wintypes.DWORD]
+            user32.ExitWindowsEx.restype = wintypes.BOOL
+            ewx_flag = (0x00000002 if act == "restart" else 0x00000008) | 0x00000010
+            user32.ExitWindowsEx(ewx_flag, 0)
 
     def build_pc_telemetry_payload(self) -> dict:
-        """Returns live PC hostname, battery/power status, and master system volume."""
+        """Returns live PC hostname, battery/power status, volume, brightness, and physical MACs."""
         has_battery = False
         battery_pct = None
         ac_online = True
@@ -146,10 +510,13 @@ class TouchServer:
             "battery_pct": battery_pct,
             "ac_online": ac_online,
             "is_charging": is_charging,
-            "battery_health": self._battery_health,
             "power_source": "AC Power" if ac_online else "Battery",
             "volume": vol_info.get("volume", 100),
             "muted": vol_info.get("muted", False),
+            "brightness": self.brightness_ctrl.level,
+            "brightness_supported": self.brightness_ctrl.supported,
+            "mac": self._mac_addresses[0] if self._mac_addresses else "",
+            "macs": self._mac_addresses,
         }
 
     def _on_external_audio_change(self):
@@ -389,17 +756,32 @@ class TouchServer:
                         )
                         await websocket.send(json.dumps(self.build_pc_telemetry_payload()))
 
+                    elif msg_type == "set_brightness":
+                        bri_val = data.get("brightness")
+                        if bri_val is not None:
+                            self.brightness_ctrl.set_level(int(bri_val))
+                        await websocket.send(json.dumps(self.build_pc_telemetry_payload()))
+
                     elif msg_type == "power_action":
                         act = str(data.get("action", "")).lower().strip()
                         print(f"[*] Power action requested: {act}", flush=True)
-                        if act == "lock" and sys.platform == "win32":
-                            ctypes.windll.user32.LockWorkStation()
-                        elif act == "sleep" and sys.platform == "win32":
-                            subprocess.Popen(["rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"])
-                        elif act == "restart" and sys.platform == "win32":
-                            subprocess.Popen(["shutdown", "/r", "/t", "0"])
-                        elif act == "shutdown" and sys.platform == "win32":
-                            subprocess.Popen(["shutdown", "/s", "/t", "0"])
+                        try:
+                            await websocket.send(json.dumps({
+                                "type": "power_action_ack",
+                                "action": act,
+                                "status": "ok",
+                            }))
+                        except Exception:
+                            pass
+                        if act in ("sleep", "restart", "shutdown"):
+                            # Give the phone ~150ms to receive ack & switch UI before OS suspends/restarts
+                            def _delayed_exec(action_name=act):
+                                time.sleep(0.16)
+                                self.execute_power_action(action_name)
+
+                            threading.Thread(target=_delayed_exec, daemon=True).start()
+                        elif act in ("lock", "wake", "display_off"):
+                            threading.Thread(target=self.execute_power_action, args=(act,), daemon=True).start()
 
                     # --- DUAL MONITOR & SPACEDESK ENGINE ---
                     elif msg_type == "get_monitors":

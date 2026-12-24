@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../services/connection_service.dart';
@@ -11,6 +10,7 @@ import 'dual_monitor_screen.dart';
 import 'game_console_screen.dart';
 import 'media_screen.dart';
 import 'trackpad_screen.dart';
+import 'truck_controller_screen.dart';
 
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
@@ -38,8 +38,11 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
   double _sleepHoldProgress = 0.0;
   bool _isHoldingSleep = false;
 
-  // Local slider drag override so volume dragging stays buttery smooth
+  // Local slider drag overrides + throttle timestamps for live simultaneous sync
   double? _draggingVolume;
+  double? _draggingBrightness;
+  DateTime _lastVolSendTime = DateTime.fromMillisecondsSinceEpoch(0);
+  DateTime _lastBriSendTime = DateTime.fromMillisecondsSinceEpoch(0);
 
   @override
   void initState() {
@@ -273,9 +276,9 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
                     Expanded(
                       child: _buildPowerTile(
                         ctx: ctx,
-                        icon: Icons.bedtime_outlined,
-                        label: 'Sleep PC',
-                        action: 'sleep',
+                        icon: _conn.isPcSleeping ? Icons.wb_sunny_outlined : Icons.bedtime_outlined,
+                        label: _conn.isPcSleeping ? 'Wake PC' : 'Sleep PC',
+                        action: _conn.isPcSleeping ? 'wake' : 'sleep',
                       ),
                     ),
                   ],
@@ -339,6 +342,11 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
       padding: const EdgeInsets.symmetric(vertical: 14),
       onTap: () {
         Navigator.of(ctx).pop();
+        if (action == 'wake') {
+          _conn.wakePc();
+          _showToast('Sending wake signal to ${_conn.pcHostname}...');
+          return;
+        }
         if (!_conn.isConnected) {
           _showToast('Connect to PC first to run power actions.');
           return;
@@ -378,25 +386,29 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
         ? (isUsb ? '<1 ms' : '${_conn.latencyMs} ms')
         : '-- ms';
 
-    // Battery & Power telemetry
+    final bool isSleeping = _conn.isPcSleeping;
+
+    // Battery & Power telemetry (Battery Health removed per clean layout)
     final bool hasBatt = isConn && _conn.pcHasBattery && _conn.pcBatteryPct != null;
     final int battPct = hasBatt ? _conn.pcBatteryPct! : 0;
     final String battText = hasBatt ? '$battPct%' : (isConn ? 'AC' : '--%');
-    final String battSub = !isConn
-        ? 'Offline • Standby'
-        : (hasBatt
-            ? '${_conn.pcIsCharging ? "Charging" : "On Battery"}  •  ${_conn.pcAcPower ? "AC Power" : "Battery"}'
-            : 'Desktop  •  AC Power');
-    final String healthText = (isConn && _conn.pcBatteryHealth != null)
-        ? '${_conn.pcBatteryHealth}%'
-        : (isConn ? 'Good' : '--%');
-    final String sourceText = isConn ? (_conn.pcAcPower ? 'AC Power' : 'Battery') : 'Standby';
+    final String battSub = isSleeping
+        ? 'PC Asleep • Standby'
+        : (!isConn
+            ? 'Offline • Standby'
+            : (hasBatt
+                ? '${_conn.pcIsCharging ? "Charging" : "On Battery"}  •  ${_conn.pcAcPower ? "AC Power" : "Battery"}'
+                : 'Desktop  •  AC Power'));
+    final String sourceText = isSleeping
+        ? 'Sleep'
+        : (isConn ? (_conn.pcAcPower ? 'AC Power' : 'Battery') : 'Standby');
 
-    // System Volume telemetry
+    // System Volume & Display Brightness telemetry
     final int displayVol = _draggingVolume?.round() ?? _conn.pcVolume;
     final bool isMuted = _conn.pcMuted;
+    final int displayBrightness = (_draggingBrightness?.round() ?? _conn.pcBrightness).clamp(0, 100);
 
-    // Audio Share state
+    // Audio Controller grid icon state
     final bool isAudioStreaming = _audio.isStreaming;
 
     return SingleChildScrollView(
@@ -584,111 +596,60 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
 
           const SizedBox(height: 12),
 
-          // 3. BATTERY & POWER TELEMETRY CARD
+          // 3. CLEAN BATTERY & POWER TELEMETRY CARD (No Battery Health)
           NeuEntrance(
             delayMs: 80,
             child: NeuCard(
               borderRadius: 22,
               padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-              child: Row(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  // Left side: Icon + Big % + Subtitle + Progress bar
-                  Expanded(
-                    flex: 12,
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Row(
+                  Row(
+                    children: [
+                      Icon(
+                        isConn && _conn.pcIsCharging
+                            ? Icons.battery_charging_full_rounded
+                            : Icons.battery_std_rounded,
+                        color: Colors.white,
+                        size: 36,
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            Icon(
-                              isConn && _conn.pcIsCharging
-                                  ? Icons.battery_charging_full_rounded
-                                  : Icons.battery_std_rounded,
-                              color: Colors.white,
-                              size: 40,
-                            ),
-                            const SizedBox(width: 10),
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Text(
-                                    battText,
-                                    style: const TextStyle(
-                                      color: Colors.white,
-                                      fontSize: 27,
-                                      fontWeight: FontWeight.w700,
-                                      height: 1.05,
-                                    ),
-                                  ),
-                                  const SizedBox(height: 2),
-                                  Text(
-                                    battSub,
-                                    style: const TextStyle(
-                                      color: NeuColors.textSecondary,
-                                      fontSize: 11,
-                                    ),
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                  ),
-                                ],
+                            Text(
+                              battText,
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontSize: 25,
+                                fontWeight: FontWeight.w700,
+                                height: 1.05,
                               ),
                             ),
-                          ],
-                        ),
-                        const SizedBox(height: 12),
-                        NeuProgressBar(
-                          value: hasBatt ? (battPct / 100.0) : (isConn ? 1.0 : 0.0),
-                          height: 8,
-                        ),
-                      ],
-                    ),
-                  ),
-
-                  Container(
-                    width: 1,
-                    height: 76,
-                    margin: const EdgeInsets.symmetric(horizontal: 14),
-                    color: Colors.white.withValues(alpha: 0.12),
-                  ),
-
-                  // Right side: Battery Health & Power Source
-                  Expanded(
-                    flex: 8,
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Row(
-                          children: [
-                            const Icon(Icons.favorite_rounded, color: Colors.white, size: 15),
-                            const SizedBox(width: 8),
-                            Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  healthText,
-                                  style: const TextStyle(
-                                    color: Colors.white,
-                                    fontSize: 13.5,
-                                    fontWeight: FontWeight.w700,
-                                  ),
-                                ),
-                                const Text(
-                                  'Battery Health',
-                                  style: TextStyle(
-                                    color: NeuColors.textSecondary,
-                                    fontSize: 10.5,
-                                  ),
-                                ),
-                              ],
+                            const SizedBox(height: 2),
+                            Text(
+                              battSub,
+                              style: const TextStyle(
+                                color: NeuColors.textSecondary,
+                                fontSize: 11,
+                              ),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
                             ),
                           ],
                         ),
-                        const SizedBox(height: 12),
-                        Row(
+                      ),
+                      const SizedBox(width: 10),
+                      NeuWell(
+                        borderRadius: 16,
+                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
                           children: [
                             const Icon(Icons.power_rounded, color: Colors.white, size: 15),
-                            const SizedBox(width: 8),
+                            const SizedBox(width: 7),
                             Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
@@ -696,7 +657,7 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
                                   sourceText,
                                   style: const TextStyle(
                                     color: Colors.white,
-                                    fontSize: 13.5,
+                                    fontSize: 12.5,
                                     fontWeight: FontWeight.w700,
                                   ),
                                 ),
@@ -704,15 +665,20 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
                                   'Power Source',
                                   style: TextStyle(
                                     color: NeuColors.textSecondary,
-                                    fontSize: 10.5,
+                                    fontSize: 10,
                                   ),
                                 ),
                               ],
                             ),
                           ],
                         ),
-                      ],
-                    ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  NeuProgressBar(
+                    value: hasBatt ? (battPct / 100.0) : (isConn ? 1.0 : 0.0),
+                    height: 8,
                   ),
                 ],
               ),
@@ -721,7 +687,7 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
 
           const SizedBox(height: 12),
 
-          // 4. SYSTEM VOLUME & SLEEP/POWER SPLIT ROW
+          // 4. SYSTEM VOLUME & BRIGHTNESS SPLIT ROW
           NeuEntrance(
             delayMs: 120,
             child: IntrinsicHeight(
@@ -743,29 +709,33 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
                               Icon(
                                 isMuted ? Icons.volume_off_rounded : Icons.volume_up_rounded,
                                 color: Colors.white,
-                                size: 28,
+                                size: 26,
                               ),
                               const SizedBox(width: 10),
-                              Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Text(
-                                    isConn ? '$displayVol%' : '--%',
-                                    style: const TextStyle(
-                                      color: Colors.white,
-                                      fontSize: 20,
-                                      fontWeight: FontWeight.w700,
-                                      height: 1.05,
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      isConn ? '$displayVol%' : '--%',
+                                      style: const TextStyle(
+                                        color: Colors.white,
+                                        fontSize: 19,
+                                        fontWeight: FontWeight.w700,
+                                        height: 1.05,
+                                      ),
                                     ),
-                                  ),
-                                  const Text(
-                                    'System Volume',
-                                    style: TextStyle(
-                                      color: NeuColors.textSecondary,
-                                      fontSize: 10.5,
+                                    const Text(
+                                      'System Volume',
+                                      style: TextStyle(
+                                        color: NeuColors.textSecondary,
+                                        fontSize: 10.5,
+                                      ),
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
                                     ),
-                                  ),
-                                ],
+                                  ],
+                                ),
                               ),
                             ],
                           ),
@@ -778,7 +748,16 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
                                   min: 0,
                                   max: 100,
                                   onChanged: (val) {
+                                    final int prevPct = (_draggingVolume ?? _conn.pcVolume).round();
+                                    final int nextPct = val.round();
                                     setState(() => _draggingVolume = val);
+                                    final now = DateTime.now();
+                                    if (_conn.isConnected &&
+                                        nextPct != prevPct &&
+                                        now.difference(_lastVolSendTime).inMilliseconds >= 50) {
+                                      _lastVolSendTime = now;
+                                      _conn.setPcVolume(nextPct, mute: false);
+                                    }
                                   },
                                   onChangeEnd: (val) {
                                     final int pct = val.round();
@@ -818,94 +797,105 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
 
                   const SizedBox(width: 12),
 
-                  // Right Card: Sleep (Hold) | Power (More options)
+                  // Right Card: Display Brightness + Live Slider
                   Expanded(
                     flex: 10,
                     child: NeuCard(
                       borderRadius: 22,
-                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 12),
-                      child: Row(
+                      padding: const EdgeInsets.fromLTRB(14, 12, 10, 10),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
                         children: [
-                          // Left Half: Hold to Sleep
-                          Expanded(
-                            child: GestureDetector(
-                              behavior: HitTestBehavior.opaque,
-                              onLongPressStart: (_) => _startHoldToSleep(),
-                              onLongPressEnd: (_) => _cancelHoldToSleep(),
-                              onLongPressCancel: _cancelHoldToSleep,
-                              onTap: () => _showToast('Hold "Sleep" to put PC to sleep'),
-                              child: Column(
-                                mainAxisAlignment: MainAxisAlignment.center,
-                                children: [
-                                  Stack(
-                                    alignment: Alignment.center,
-                                    children: [
-                                      if (_isHoldingSleep)
-                                        SizedBox(
-                                          width: 34,
-                                          height: 34,
-                                          child: CircularProgressIndicator(
-                                            value: _sleepHoldProgress.clamp(0.0, 1.0),
-                                            strokeWidth: 2.2,
-                                            color: Colors.white,
-                                            backgroundColor: Colors.white.withValues(alpha: 0.14),
-                                          ),
-                                        ),
-                                      const Icon(Icons.nightlight_round, color: Colors.white, size: 22),
-                                    ],
-                                  ),
-                                  const SizedBox(height: 6),
-                                  const Text(
-                                    'Sleep',
-                                    style: TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.w600),
-                                  ),
-                                  const Text(
-                                    'Hold to sleep',
-                                    style: TextStyle(color: NeuColors.textSecondary, fontSize: 9.5),
-                                  ),
-                                  const SizedBox(height: 5),
-                                  Container(
-                                    width: 6,
-                                    height: 6,
-                                    decoration: BoxDecoration(
-                                      shape: BoxShape.circle,
-                                      color: _isHoldingSleep ? Colors.white : NeuColors.textSecondary,
+                          Row(
+                            children: [
+                              const Icon(
+                                Icons.brightness_6_rounded,
+                                color: Colors.white,
+                                size: 25,
+                              ),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      isConn ? '$displayBrightness%' : '--%',
+                                      style: const TextStyle(
+                                        color: Colors.white,
+                                        fontSize: 19,
+                                        fontWeight: FontWeight.w700,
+                                        height: 1.05,
+                                      ),
                                     ),
-                                  ),
-                                ],
+                                    const Text(
+                                      'Brightness',
+                                      style: TextStyle(
+                                        color: NeuColors.textSecondary,
+                                        fontSize: 10.5,
+                                      ),
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                    ),
+                                  ],
+                                ),
                               ),
-                            ),
+                            ],
                           ),
-
-                          Container(
-                            width: 1,
-                            height: 68,
-                            color: Colors.white.withValues(alpha: 0.12),
-                          ),
-
-                          // Right Half: Power More Options
-                          Expanded(
-                            child: GestureDetector(
-                              behavior: HitTestBehavior.opaque,
-                              onTap: _openPowerOptionsSheet,
-                              child: const Column(
-                                mainAxisAlignment: MainAxisAlignment.center,
-                                children: [
-                                  Icon(Icons.power_settings_new_rounded, color: Colors.white, size: 22),
-                                  SizedBox(height: 6),
-                                  Text(
-                                    'Power',
-                                    style: TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.w600),
-                                  ),
-                                  Text(
-                                    'More options',
-                                    style: TextStyle(color: NeuColors.textSecondary, fontSize: 9.5),
-                                  ),
-                                  SizedBox(height: 3),
-                                  Icon(Icons.keyboard_arrow_down_rounded, color: NeuColors.textSecondary, size: 15),
-                                ],
+                          const SizedBox(height: 4),
+                          Row(
+                            children: [
+                              Expanded(
+                                child: NeuSlider(
+                                  value: displayBrightness.toDouble(),
+                                  min: 0,
+                                  max: 100,
+                                  onChanged: (val) {
+                                    final int prevPct = (_draggingBrightness ?? _conn.pcBrightness).round();
+                                    final int nextPct = val.round();
+                                    setState(() => _draggingBrightness = val);
+                                    final now = DateTime.now();
+                                    if (_conn.isConnected &&
+                                        nextPct != prevPct &&
+                                        now.difference(_lastBriSendTime).inMilliseconds >= 45) {
+                                      _lastBriSendTime = now;
+                                      _conn.setPcBrightness(nextPct);
+                                    }
+                                  },
+                                  onChangeEnd: (val) {
+                                    final int pct = val.round();
+                                    setState(() => _draggingBrightness = null);
+                                    if (_conn.isConnected) {
+                                      _conn.setPcBrightness(pct);
+                                    } else {
+                                      _showToast('Connect to PC to adjust brightness');
+                                    }
+                                  },
+                                ),
                               ),
-                            ),
+                              GestureDetector(
+                                onTap: () {
+                                  HapticFeedback.selectionClick();
+                                  if (_conn.isConnected) {
+                                    final int next = displayBrightness < 50
+                                        ? 80
+                                        : (displayBrightness < 95 ? 100 : 30);
+                                    _conn.setPcBrightness(next);
+                                    _showToast('Brightness set to $next%');
+                                  } else {
+                                    _showToast('Connect to PC to adjust brightness');
+                                  }
+                                },
+                                child: const Padding(
+                                  padding: EdgeInsets.only(right: 4),
+                                  child: Icon(
+                                    Icons.wb_sunny_outlined,
+                                    color: NeuColors.textSecondary,
+                                    size: 17,
+                                  ),
+                                ),
+                              ),
+                            ],
                           ),
                         ],
                       ),
@@ -918,78 +908,144 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
 
           const SizedBox(height: 12),
 
-          // 5. LAPTOP AUDIO SHARE BAR
+          // 5. SMART SLEEP / WAKE UP + POWER ACTION STRIP
           NeuEntrance(
             delayMs: 160,
             child: NeuCard(
               borderRadius: 22,
-              highlighted: isAudioStreaming,
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
+              highlighted: isSleeping,
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 11),
               child: Row(
                 children: [
-                  GestureDetector(
-                    onTap: () => _openScreen(const AudioControllerScreen()),
-                    child: NeuWaveformIcon(active: isAudioStreaming, size: 26),
-                  ),
-                  const SizedBox(width: 14),
+                  // Left Half: Hold to Sleep -> switches to Tap to Wake Up when asleep (long-press resets)
                   Expanded(
                     child: GestureDetector(
-                      onTap: () => _openScreen(const AudioControllerScreen()),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          const Text(
-                            'Laptop Audio Share',
-                            style: TextStyle(
-                              color: Colors.white,
-                              fontSize: 14.5,
-                              fontWeight: FontWeight.w700,
+                      behavior: HitTestBehavior.opaque,
+                      onLongPressStart: isSleeping ? null : (_) => _startHoldToSleep(),
+                      onLongPressEnd: isSleeping ? null : (_) => _cancelHoldToSleep(),
+                      onLongPressCancel: isSleeping ? null : _cancelHoldToSleep,
+                      onLongPress: isSleeping
+                          ? () {
+                              HapticFeedback.selectionClick();
+                              _conn.clearSleepFlag();
+                              _showToast('Reset to Sleep mode');
+                            }
+                          : null,
+                      onTap: () {
+                        if (isSleeping) {
+                          HapticFeedback.mediumImpact();
+                          _conn.wakePc();
+                          _showToast('Sending wake signal to ${_conn.pcHostname}...');
+                        } else {
+                          _showToast('Hold "Sleep" to put PC to sleep');
+                        }
+                      },
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            Stack(
+                              alignment: Alignment.center,
+                              children: [
+                                if (_isHoldingSleep && !isSleeping)
+                                  SizedBox(
+                                    width: 32,
+                                    height: 32,
+                                    child: CircularProgressIndicator(
+                                      value: _sleepHoldProgress.clamp(0.0, 1.0),
+                                      strokeWidth: 2.2,
+                                      color: Colors.white,
+                                      backgroundColor: Colors.white.withValues(alpha: 0.14),
+                                    ),
+                                  ),
+                                if (isSleeping)
+                                  Container(
+                                    padding: const EdgeInsets.all(4.5),
+                                    decoration: BoxDecoration(
+                                      color: const Color(0xFFDCDCE4),
+                                      borderRadius: BorderRadius.circular(7),
+                                    ),
+                                    child: const Icon(
+                                      Icons.wb_sunny_rounded,
+                                      color: Color(0xFF09090B),
+                                      size: 15,
+                                    ),
+                                  )
+                                else
+                                  const Icon(Icons.nightlight_round, color: Colors.white, size: 21),
+                              ],
                             ),
-                          ),
-                          const SizedBox(height: 2),
-                          Text(
-                            isAudioStreaming
-                                ? (_audio.socketConnected ? 'Streaming 48kHz PCM live' : 'Connecting audio relay...')
-                                : 'Stream laptop audio to your phone',
-                            style: const TextStyle(
-                              color: NeuColors.textSecondary,
-                              fontSize: 11,
+                            const SizedBox(width: 10),
+                            Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Text(
+                                  isSleeping ? 'Wake Up' : 'Sleep',
+                                  style: const TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 13.5,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                                Text(
+                                  isSleeping ? 'Tap to wake PC' : 'Hold to sleep',
+                                  style: const TextStyle(
+                                    color: NeuColors.textSecondary,
+                                    fontSize: 10,
+                                  ),
+                                ),
+                              ],
                             ),
-                          ),
-                        ],
+                          ],
+                        ),
                       ),
                     ),
                   ),
-                  const SizedBox(width: 10),
-                  NeuButton(
-                    borderRadius: 20,
-                    highlighted: isAudioStreaming,
-                    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 9),
-                    onTap: () {
-                      if (isAudioStreaming) {
-                        _audio.stopStream();
-                      } else {
-                        _audio.startStream();
-                      }
-                    },
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(
-                          isAudioStreaming ? Icons.stop_rounded : Icons.play_arrow_rounded,
-                          color: Colors.white,
-                          size: 16,
+
+                  Container(
+                    width: 1,
+                    height: 38,
+                    color: Colors.white.withValues(alpha: 0.12),
+                  ),
+
+                  // Right Half: Power More Options
+                  Expanded(
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTap: _openPowerOptionsSheet,
+                      child: const Padding(
+                        padding: EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            Icon(Icons.power_settings_new_rounded, color: Colors.white, size: 21),
+                            SizedBox(width: 10),
+                            Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Text(
+                                  'Power',
+                                  style: TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 13.5,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                                Text(
+                                  'More options',
+                                  style: TextStyle(
+                                    color: NeuColors.textSecondary,
+                                    fontSize: 10,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ],
                         ),
-                        const SizedBox(width: 5),
-                        Text(
-                          isAudioStreaming ? 'Stop' : 'Start',
-                          style: const TextStyle(
-                            color: Colors.white,
-                            fontSize: 12.5,
-                            fontWeight: FontWeight.w700,
-                          ),
-                        ),
-                      ],
+                      ),
                     ),
                   ),
                 ],
@@ -999,7 +1055,7 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
 
           const SizedBox(height: 12),
 
-          // 6. CONTROLLER MODES 3x2 GRID CARD
+          // 6. CONTROLLER MODES 3x2 GRID CARD (Audio stays inside Modes)
           NeuEntrance(
             delayMs: 200,
             child: NeuCard(
@@ -1024,7 +1080,7 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
                         Row(
                           children: const [
                             Text(
-                              '6 Modes',
+                              '7 Modes',
                               style: TextStyle(
                                 color: NeuColors.textSecondary,
                                 fontSize: 11.5,
@@ -1104,6 +1160,47 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
                         ),
                       ),
                     ],
+                  ),
+                  const SizedBox(height: 10),
+                  NeuButton(
+                    borderRadius: 16,
+                    height: 62,
+                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                    onTap: () => _openScreen(const TruckControllerScreen()),
+                    child: Row(
+                      children: const [
+                        Icon(Icons.local_shipping_rounded, color: Colors.white, size: 22),
+                        SizedBox(width: 12),
+                        Expanded(
+                          child: Column(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                'ETS2 TruckPad',
+                                style: TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                              SizedBox(height: 2),
+                              Text(
+                                'Truck Cockpit, 12-Speed Shifter, Pedals & CB Radio',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  color: NeuColors.textSecondary,
+                                  fontSize: 10,
+                                  fontWeight: FontWeight.w500,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        Icon(Icons.chevron_right_rounded, color: NeuColors.textSecondary, size: 18),
+                      ],
+                    ),
                   ),
                 ],
               ),
@@ -1696,139 +1793,97 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
 
   // ===========================================================================
   // FLOATING BOTTOM NAVIGATION BAR:
-  // Option 1: Unified Glass Dock with Hairline Dividers & Fluid Pill Slide
-  // [Menu (Left)]  |  Connect (Center, No Circle)  |  [Settings (Right)]
+  // Model 5 — Split Adaptive Pills (Dual Floating Islands)
+  // Left expanding [Menu / Settings] pill + detached [Connect] island
   // ===========================================================================
   Widget _buildFloatingBottomNav() {
     final bool isConn = _conn.isConnected;
     final bool isConnecting = _conn.state == ConnectionStateEnum.connecting;
 
     return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
-      child: NeuCard(
-        borderRadius: 28,
-        padding: const EdgeInsets.all(6),
-        child: AnimatedBuilder(
-          animation: _pageController,
-          builder: (context, _) {
-            double page = _activeNavIndex.toDouble();
-            if (_pageController.hasClients &&
-                _pageController.position.hasContentDimensions &&
-                _pageController.page != null) {
-              page = _pageController.page!.clamp(0.0, 1.0);
-            }
+      padding: const EdgeInsets.fromLTRB(18, 0, 18, 14),
+      child: Row(
+        children: [
+          // Left Island: Expanding Adaptive [Menu / Settings] Pill
+          Expanded(
+            child: Container(
+              height: 54,
+              padding: const EdgeInsets.all(5),
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(27),
+                color: const Color(0xEB101014),
+                border: Border.all(
+                  color: Colors.white.withValues(alpha: 0.11),
+                  width: 1.0,
+                ),
+                boxShadow: [
+                  BoxShadow(
+                    color: Colors.black.withValues(alpha: 0.88),
+                    offset: const Offset(0, 14),
+                    blurRadius: 30,
+                  ),
+                ],
+              ),
+              child: AnimatedBuilder(
+                animation: _pageController,
+                builder: (context, _) {
+                  double page = _activeNavIndex.toDouble();
+                  if (_pageController.hasClients &&
+                      _pageController.position.hasContentDimensions &&
+                      _pageController.page != null) {
+                    page = _pageController.page!.clamp(0.0, 1.0);
+                  }
 
-            return LayoutBuilder(
-              builder: (context, constraints) {
-                final double totalW = constraints.maxWidth;
-                // Two vertical divider slots (each 1px divider + 6px horizontal margin each side = 13px)
-                const double dividerSlotW = 13.0;
-                final double flexW = (totalW - dividerSlotW * 2).clamp(0.0, double.infinity);
-                final double tabW = flexW * (9.0 / 29.0);
-                final double rightStart = totalW - tabW;
+                  final double menuStrength = (1.0 - page).clamp(0.0, 1.0);
+                  final double settingsStrength = page.clamp(0.0, 1.0);
 
-                // Subtle fluid stretch while gliding across the dock
-                final double stretch = math.sin(page * math.pi) * 20.0;
-                final double pillW = tabW + stretch;
-                final double pillLeft = (rightStart * page - stretch * 0.5)
-                    .clamp(0.0, (totalW - pillW).clamp(0.0, totalW));
-
-                return SizedBox(
-                  height: 50,
-                  child: Stack(
+                  return Row(
                     children: [
-                      // Fluid gliding obsidian glass capsule behind Menu <-> Settings
-                      Positioned(
-                        left: pillLeft,
-                        top: 0,
-                        bottom: 0,
-                        width: pillW,
-                        child: IgnorePointer(
-                          child: Container(
-                            decoration: BoxDecoration(
-                              borderRadius: BorderRadius.circular(22),
-                              gradient: const LinearGradient(
-                                begin: Alignment.topCenter,
-                                end: Alignment.bottomCenter,
-                                colors: [
-                                  Color(0xFF282832),
-                                  Color(0xFF141419),
-                                  Color(0xFF1E1E24),
-                                ],
-                              ),
-                              border: Border.all(
-                                color: Colors.white.withValues(alpha: 0.28),
-                                width: 1.0,
-                              ),
-                              boxShadow: [
-                                BoxShadow(
-                                  color: Colors.white.withValues(alpha: 0.08),
-                                  blurRadius: 12,
-                                ),
-                              ],
-                            ),
-                          ),
+                      Expanded(
+                        flex: (1000 + (550 * menuStrength)).round(),
+                        child: _buildNavItem(
+                          index: 0,
+                          icon: Icons.apps_rounded,
+                          label: 'Menu',
+                          activeStrength: menuStrength,
                         ),
                       ),
-
-                      // Foreground dock items
-                      Row(
-                        children: [
-                          Expanded(
-                            flex: 9,
-                            child: _buildNavItem(
-                              index: 0,
-                              icon: Icons.apps_rounded,
-                              label: 'Menu',
-                              activeStrength: (1.0 - page).clamp(0.0, 1.0),
-                            ),
-                          ),
-                          Container(
-                            width: 1,
-                            height: 22,
-                            margin: const EdgeInsets.symmetric(horizontal: 6),
-                            color: Colors.white.withValues(alpha: 0.12),
-                          ),
-                          Expanded(
-                            flex: 11,
-                            child: _buildCenterConnectAction(
-                              isConn: isConn,
-                              isConnecting: isConnecting,
-                            ),
-                          ),
-                          Container(
-                            width: 1,
-                            height: 22,
-                            margin: const EdgeInsets.symmetric(horizontal: 6),
-                            color: Colors.white.withValues(alpha: 0.12),
-                          ),
-                          Expanded(
-                            flex: 9,
-                            child: _buildNavItem(
-                              index: 1,
-                              icon: Icons.settings_rounded,
-                              label: 'Settings',
-                              activeStrength: page.clamp(0.0, 1.0),
-                            ),
-                          ),
-                        ],
+                      const SizedBox(width: 4),
+                      Expanded(
+                        flex: (1000 + (550 * settingsStrength)).round(),
+                        child: _buildNavItem(
+                          index: 1,
+                          icon: Icons.settings_rounded,
+                          label: 'Settings',
+                          activeStrength: settingsStrength,
+                        ),
                       ),
                     ],
-                  ),
-                );
-              },
-            );
-          },
-        ),
+                  );
+                },
+              ),
+            ),
+          ),
+
+          const SizedBox(width: 10),
+
+          // Detached Right/Action Island: Connect Floating Capsule
+          _buildDetachedConnectIsland(
+            isConn: isConn,
+            isConnecting: isConnecting,
+          ),
+        ],
       ),
     );
   }
 
-  Widget _buildCenterConnectAction({
+  Widget _buildDetachedConnectIsland({
     required bool isConn,
     required bool isConnecting,
   }) {
-    final bool lit = isConn || isConnecting;
+    const Color textColor = Color(0xFFE8E8F0);
+    final String label = isConn ? 'Connected' : (isConnecting ? 'Linking...' : 'Connect');
+
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
       onTapDown: (_) => setState(() => _connectPressed = true),
@@ -1838,76 +1893,80 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
       onLongPress: () => _selectNavTab(1),
       child: AnimatedScale(
         scale: _connectPressed ? 0.92 : 1.0,
-        duration: const Duration(milliseconds: 110),
+        duration: const Duration(milliseconds: 120),
         curve: Curves.easeOutCubic,
-        child: Container(
-          color: Colors.transparent,
-          alignment: Alignment.center,
-          padding: const EdgeInsets.symmetric(horizontal: 6),
-          child: FittedBox(
-            fit: BoxFit.scaleDown,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(
-                      isConnecting
-                          ? Icons.wifi_tethering_rounded
-                          : Icons.power_rounded,
-                      color: lit ? Colors.white : Colors.white.withValues(alpha: 0.85),
-                      size: 17,
-                      shadows: lit
-                          ? [
-                              Shadow(
-                                color: Colors.white.withValues(alpha: 0.55),
-                                blurRadius: 8,
-                              ),
-                            ]
-                          : null,
-                    ),
-                    const SizedBox(width: 6),
-                    Text(
-                      isConnecting ? 'Linking...' : 'Connect',
-                      style: TextStyle(
-                        color: lit ? Colors.white : Colors.white.withValues(alpha: 0.88),
-                        fontSize: 12.5,
-                        fontWeight: lit ? FontWeight.w800 : FontWeight.w700,
-                        letterSpacing: 0.3,
-                        shadows: lit
-                            ? [
-                                Shadow(
-                                  color: Colors.white.withValues(alpha: 0.45),
-                                  blurRadius: 8,
-                                ),
-                              ]
-                            : null,
-                      ),
-                    ),
-                  ],
+        child: AnimatedBuilder(
+          animation: _pulseAnimation,
+          builder: (context, child) {
+            return AnimatedContainer(
+              duration: const Duration(milliseconds: 220),
+              curve: Curves.easeOutCubic,
+              height: 54,
+              padding: const EdgeInsets.symmetric(horizontal: 18),
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(27),
+                gradient: LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                  colors: isConn
+                      ? const [Color(0xFF22222B), Color(0xFF111116)]
+                      : const [Color(0xFF1B1B22), Color(0xFF0E0E12)],
                 ),
-                AnimatedContainer(
-                  duration: const Duration(milliseconds: 220),
-                  curve: Curves.easeOutCubic,
-                  margin: const EdgeInsets.only(top: 4),
-                  height: 2,
-                  width: isConn ? 24 : (isConnecting ? 14 : 0),
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(2),
-                    color: Colors.white,
-                    boxShadow: lit
-                        ? [
-                            BoxShadow(
-                              color: Colors.white.withValues(alpha: 0.75),
-                              blurRadius: 6,
-                            ),
-                          ]
-                        : null,
+                border: Border.all(
+                  color: Colors.white.withValues(
+                    alpha: isConn ? 0.28 : (isConnecting ? 0.36 : 0.15),
                   ),
+                  width: 1.0,
                 ),
-              ],
-            ),
+                boxShadow: [
+                  BoxShadow(
+                    color: Colors.black.withValues(alpha: 0.88),
+                    offset: const Offset(0, 14),
+                    blurRadius: 30,
+                  ),
+                  if (isConnecting)
+                    BoxShadow(
+                      color: Colors.white.withValues(alpha: 0.18 * _pulseAnimation.value),
+                      spreadRadius: 2.0 * _pulseAnimation.value,
+                      blurRadius: 10,
+                    ),
+                ],
+              ),
+              child: child,
+            );
+          },
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              // Invert only the connected symbol inside a soft-white mini badge so the button stays eye-friendly dark
+              AnimatedContainer(
+                duration: const Duration(milliseconds: 200),
+                curve: Curves.easeOutCubic,
+                padding: EdgeInsets.all(isConn ? 3.0 : 0.0),
+                decoration: BoxDecoration(
+                  color: isConn ? const Color(0xFFDCDCE4) : Colors.transparent,
+                  borderRadius: BorderRadius.circular(6),
+                ),
+                child: Icon(
+                  isConnecting
+                      ? Icons.wifi_tethering_rounded
+                      : Icons.power_rounded,
+                  color: isConn ? const Color(0xFF09090B) : textColor,
+                  size: isConn ? 13 : 17,
+                ),
+              ),
+              const SizedBox(width: 7),
+              Text(
+                label,
+                style: TextStyle(
+                  color: isConn ? Colors.white : textColor,
+                  fontSize: 12,
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: 0.2,
+                ),
+              ),
+            ],
           ),
         ),
       ),
@@ -1921,34 +1980,66 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
     required double activeStrength,
   }) {
     final Color fgColor = Color.lerp(
-      NeuColors.textSecondary,
+      const Color(0xFF6A6A76),
       Colors.white,
       activeStrength,
     )!;
-    final double scale = 0.96 + (0.04 * activeStrength);
 
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
       onTap: () => _selectNavTab(index),
-      child: Center(
-        child: Transform.scale(
-          scale: scale,
+      child: Container(
+        height: 44,
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(22),
+          gradient: activeStrength > 0.02
+              ? LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                  colors: [
+                    const Color(0xFF25252D).withValues(alpha: activeStrength),
+                    const Color(0xFF15151A).withValues(alpha: activeStrength),
+                  ],
+                )
+              : null,
+          border: Border.all(
+            color: Colors.white.withValues(alpha: 0.20 * activeStrength),
+            width: 1.0,
+          ),
+        ),
+        child: Center(
           child: FittedBox(
             fit: BoxFit.scaleDown,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Icon(icon, color: fgColor, size: 19),
-                const SizedBox(height: 2),
-                Text(
-                  label,
-                  style: TextStyle(
-                    color: fgColor,
-                    fontSize: 10.5,
-                    fontWeight: activeStrength > 0.5 ? FontWeight.w700 : FontWeight.w500,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(icon, color: fgColor, size: 18),
+                  ClipRect(
+                    child: Align(
+                      alignment: Alignment.centerLeft,
+                      widthFactor: activeStrength.clamp(0.0, 1.0),
+                      child: Padding(
+                        padding: const EdgeInsets.only(left: 6),
+                        child: Opacity(
+                          opacity: activeStrength.clamp(0.0, 1.0),
+                          child: Text(
+                            label,
+                            maxLines: 1,
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              letterSpacing: 0.15,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
           ),
         ),

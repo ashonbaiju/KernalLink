@@ -48,18 +48,27 @@ class ConnectionService extends ChangeNotifier {
   int? _pcBatteryPct;
   bool _pcIsCharging = false;
   bool _pcAcPower = true;
-  int? _pcBatteryHealth;
   int _pcVolume = 72;
   bool _pcMuted = false;
+  int _pcBrightness = 80;
+  bool _pcBrightnessSupported = true;
+  List<String> _pcMacAddresses = [];
+  bool _isPcSleeping = false;
+  DateTime? _lastVolumeEditTime;
+  DateTime? _lastBrightnessEditTime;
 
   String get pcHostname => _pcHostname ?? _discoveredHostname ?? 'My Windows PC';
   bool get pcHasBattery => _pcHasBattery;
   int? get pcBatteryPct => _pcBatteryPct;
   bool get pcIsCharging => _pcIsCharging;
   bool get pcAcPower => _pcAcPower;
-  int? get pcBatteryHealth => _pcBatteryHealth;
   int get pcVolume => _pcVolume;
   bool get pcMuted => _pcMuted;
+  int get pcBrightness => _pcBrightness;
+  bool get pcBrightnessSupported => _pcBrightnessSupported;
+  String? get pcMacAddress => _pcMacAddresses.isNotEmpty ? _pcMacAddresses.first : null;
+  List<String> get pcMacAddresses => List.unmodifiable(_pcMacAddresses);
+  bool get isPcSleeping => _isPcSleeping;
 
   // --- UDP AUTO-DISCOVERY ---
   RawDatagramSocket? _discoverySocket;
@@ -89,6 +98,15 @@ class ConnectionService extends ChangeNotifier {
       sensitivity = prefs.getDouble('sensitivity') ?? 1.0;
       deadzone = prefs.getDouble('deadzone') ?? 0.08;
       autoConnect = prefs.getBool('auto_connect') ?? true;
+      final savedMacs = prefs.getStringList('saved_macs');
+      if (savedMacs != null && savedMacs.isNotEmpty) {
+        _pcMacAddresses = savedMacs;
+      } else {
+        final singleMac = prefs.getString('saved_mac');
+        if (singleMac != null && singleMac.isNotEmpty) {
+          _pcMacAddresses = [singleMac];
+        }
+      }
       notifyListeners();
     } catch (_) {}
 
@@ -206,6 +224,10 @@ class ConnectionService extends ChangeNotifier {
       await prefs.setDouble('sensitivity', sensitivity);
       await prefs.setDouble('deadzone', deadzone);
       await prefs.setBool('auto_connect', autoConnect);
+      if (_pcMacAddresses.isNotEmpty) {
+        await prefs.setString('saved_mac', _pcMacAddresses.first);
+        await prefs.setStringList('saved_macs', _pcMacAddresses);
+      }
     } catch (_) {}
   }
 
@@ -344,7 +366,23 @@ class ConnectionService extends ChangeNotifier {
         } else if (type == 'audio_status') {
           audioStatusNotifier.value = Map<String, dynamic>.from(data);
           notifyListeners();
+        } else if (type == 'handshake_ack') {
+          if (_isPcSleeping) {
+            _isPcSleeping = false;
+            notifyListeners();
+          }
+        } else if (type == 'power_action_ack') {
+          final ackAct = data['action']?.toString();
+          if (ackAct == 'sleep' || ackAct == 'display_off') {
+            _isPcSleeping = true;
+            notifyListeners();
+          } else if (ackAct == 'wake') {
+            _isPcSleeping = false;
+            notifyListeners();
+          }
         } else if (type == 'pc_telemetry') {
+          final now = DateTime.now();
+          _isPcSleeping = false;
           if (data['hostname'] is String && (data['hostname'] as String).isNotEmpty) {
             _pcHostname = data['hostname'] as String;
           }
@@ -352,11 +390,34 @@ class ConnectionService extends ChangeNotifier {
           _pcBatteryPct = (data['battery_pct'] as num?)?.toInt();
           _pcIsCharging = data['is_charging'] == true;
           _pcAcPower = data['ac_online'] != false;
-          _pcBatteryHealth = (data['battery_health'] as num?)?.toInt();
-          if (data['volume'] is num) {
+          if (data['volume'] is num &&
+              (_lastVolumeEditTime == null || now.difference(_lastVolumeEditTime!).inMilliseconds > 700)) {
             _pcVolume = (data['volume'] as num).toInt().clamp(0, 100);
           }
           _pcMuted = data['muted'] == true;
+          if (data['brightness'] is num &&
+              (_lastBrightnessEditTime == null || now.difference(_lastBrightnessEditTime!).inMilliseconds > 700)) {
+            _pcBrightness = (data['brightness'] as num).toInt().clamp(0, 100);
+          }
+          if (data['brightness_supported'] is bool) {
+            _pcBrightnessSupported = data['brightness_supported'] as bool;
+          }
+
+          final parsedMacs = <String>[];
+          if (data['macs'] is List) {
+            for (final m in (data['macs'] as List)) {
+              final s = m.toString().trim();
+              if (s.isNotEmpty && !parsedMacs.contains(s)) parsedMacs.add(s);
+            }
+          }
+          if (data['mac'] is String && (data['mac'] as String).trim().isNotEmpty) {
+            final single = (data['mac'] as String).trim();
+            if (!parsedMacs.contains(single)) parsedMacs.insert(0, single);
+          }
+          if (parsedMacs.isNotEmpty && !listEquals(_pcMacAddresses, parsedMacs)) {
+            _pcMacAddresses = parsedMacs;
+            saveSettings();
+          }
           notifyListeners();
         } else if (type == 'screen_stop_ack' || type == 'screen_disabled') {
           _isScreenStreaming = false;
@@ -554,6 +615,7 @@ class ConnectionService extends ChangeNotifier {
   }
 
   void setPcVolume(int percent, {bool? mute}) {
+    _lastVolumeEditTime = DateTime.now();
     _pcVolume = percent.clamp(0, 100);
     if (mute != null) _pcMuted = mute;
     notifyListeners();
@@ -564,11 +626,118 @@ class ConnectionService extends ChangeNotifier {
     });
   }
 
+  void setPcBrightness(int percent) {
+    _lastBrightnessEditTime = DateTime.now();
+    _pcBrightness = percent.clamp(0, 100);
+    notifyListeners();
+    sendPacket({
+      'type': 'set_brightness',
+      'brightness': _pcBrightness,
+    });
+  }
+
   void sendPowerAction(String action) {
     sendPacket({
       'type': 'power_action',
-      'action': action, // sleep, lock, restart, shutdown
+      'action': action, // sleep, wake, display_off, lock, restart, shutdown
     });
+    if (action == 'sleep' || action == 'display_off') {
+      _isPcSleeping = true;
+      notifyListeners();
+    } else if (action == 'wake') {
+      _isPcSleeping = false;
+      notifyListeners();
+    }
+  }
+
+  void clearSleepFlag() {
+    if (_isPcSleeping) {
+      _isPcSleeping = false;
+      notifyListeners();
+    }
+  }
+
+  /// Broadcasts Wake-on-LAN magic packets for all known physical MACs + reconnects cleanly.
+  Future<void> wakePc() async {
+    if (isConnected) {
+      sendPacket({'type': 'power_action', 'action': 'wake'});
+      _isPcSleeping = false;
+      notifyListeners();
+      requestPcTelemetry();
+      return;
+    }
+
+    // Collect every known LAN target IP + subnet broadcast
+    final bcastIps = <String>{'255.255.255.255'};
+    void addIpTargets(String? hostAddr) {
+      if (hostAddr == null || hostAddr.isEmpty) return;
+      final pureIp = hostAddr.split(':').first.trim();
+      if (pureIp.isEmpty || pureIp == '127.0.0.1' || pureIp == 'localhost') return;
+      bcastIps.add(pureIp);
+      final octets = pureIp.split('.');
+      if (octets.length == 4) {
+        bcastIps.add('${octets[0]}.${octets[1]}.${octets[2]}.255');
+      }
+    }
+
+    addIpTargets(_host);
+    addIpTargets(_discoveredHost);
+    for (final h in _recentHosts) {
+      addIpTargets(h);
+    }
+
+    // Build and burst 102-byte Wake-on-LAN Magic Packets for every saved physical MAC
+    final packets = <Uint8List>[];
+    for (final macStr in _pcMacAddresses) {
+      final cleanHex = macStr.replaceAll(RegExp(r'[^0-9a-fA-F]'), '');
+      if (cleanHex.length == 12) {
+        final macBytes = Uint8List(6);
+        for (int i = 0; i < 6; i++) {
+          macBytes[i] = int.parse(cleanHex.substring(i * 2, i * 2 + 2), radix: 16);
+        }
+        final magic = Uint8List(102);
+        for (int i = 0; i < 6; i++) {
+          magic[i] = 0xFF;
+        }
+        for (int rep = 0; rep < 16; rep++) {
+          magic.setRange(6 + rep * 6, 12 + rep * 6, macBytes);
+        }
+        packets.add(magic);
+      }
+    }
+
+    if (packets.isNotEmpty) {
+      try {
+        final sock = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
+        sock.broadcastEnabled = true;
+        for (int burst = 0; burst < 3; burst++) {
+          for (final magic in packets) {
+            for (final ip in bcastIps) {
+              for (final port in const [9, 7]) {
+                try {
+                  sock.send(magic, InternetAddress(ip), port);
+                } catch (_) {}
+              }
+            }
+          }
+          if (burst < 2) {
+            await Future.delayed(const Duration(milliseconds: 65));
+          }
+        }
+        sock.close();
+      } catch (_) {}
+    }
+
+    // Attempt reconnect (prefer LAN host if USB loopback isn't awake yet)
+    String target = address;
+    if (_host == '127.0.0.1') {
+      final nonLoop = _recentHosts.firstWhere(
+        (h) => !h.startsWith('127.0.0.1'),
+        orElse: () => discoveredAddress ?? address,
+      );
+      target = nonLoop;
+    }
+    await connect(target);
   }
 }
 

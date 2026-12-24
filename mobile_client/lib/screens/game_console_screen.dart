@@ -79,19 +79,26 @@ class _GameConsoleScreenState extends State<GameConsoleScreen>
     // Steering wheel spring-back centering animation
     _wheelAnimCtrl = AnimationController(
       vsync: this,
-      duration: const Duration(milliseconds: 280),
+      duration: const Duration(milliseconds: 240),
     );
-    _wheelAnim = Tween<double>(begin: 0, end: 0).animate(
-      CurvedAnimation(parent: _wheelAnimCtrl, curve: Curves.easeOutCubic),
-    )..addListener(() {
-        if (!_isWheelTouched && _presetMode == 2) {
-          setState(() {
-            _wheelAngleDeg = _wheelAnim.value;
-            _lx = (_wheelAngleDeg / _maxWheelDeg).clamp(-1.0, 1.0);
-          });
-          _sendState();
-        }
-      });
+    _wheelAnim = const AlwaysStoppedAnimation<double>(0.0);
+    _wheelAnimCtrl.addListener(() {
+      if (!_isWheelTouched && _presetMode == 2) {
+        setState(() {
+          _wheelAngleDeg = _wheelAnim.value;
+        });
+      }
+    });
+    _wheelAnimCtrl.addStatusListener((status) {
+      if (status == AnimationStatus.completed && !_isWheelTouched && _presetMode == 2) {
+        setState(() {
+          _wheelAngleDeg = 0.0;
+          _lx = 0.0;
+        });
+        _updateWheelKeyboard(0.0);
+        _sendState();
+      }
+    });
 
     _initDefaultLayouts();
     _loadCustomLayouts();
@@ -783,7 +790,9 @@ class _GameConsoleScreenState extends State<GameConsoleScreen>
 
   void _releaseWheel() {
     _isWheelTouched = false;
+    setState(() => _lx = 0.0);
     _updateWheelKeyboard(0.0);
+    _sendState();
     _wheelAnim = Tween<double>(begin: _wheelAngleDeg, end: 0.0).animate(
       CurvedAnimation(parent: _wheelAnimCtrl, curve: Curves.easeOutCubic),
     );

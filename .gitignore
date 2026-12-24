@@ -29,3 +29,13 @@ mobile_client/android/local.properties
 Thumbs.db
 .DS_Store
 *.log
+
+# Release Binaries & Root Non-Code Files
+*.apk
+/KernalLink.exe
+/ViGEmClient.dll
+/991ab5f29a46a3d37f32ecfc20740272.jpg
+/logo.jpg
+/logo.webp
+/KERNALLINK_COMPLETE_FEATURES_AND_UI.txt
+/KERNALLINK_UI_SUMMARY.txt

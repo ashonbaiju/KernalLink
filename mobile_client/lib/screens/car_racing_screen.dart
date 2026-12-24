@@ -5,18 +5,25 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../services/connection_service.dart';
+import '../services/truck_sound_service.dart';
+import '../widgets/neumorphic.dart';
+import '../widgets/truck_cockpit_widgets.dart';
+import '../widgets/xbox_drive_cockpit.dart';
+import 'truck_controller_screen.dart';
 
 enum RacingPreset {
-  racingStick,    // Preset 1: Car Racing with Left Analog Joystick (Image 1)
-  racingArrows,   // Preset 2: Custom Car Racing with Discrete < and > Arrows (Image 2)
+  racingStick,    // Preset 1: Car Racing with Left Analog Joystick
+  racingArrows,   // Preset 2: Custom Car Racing with Discrete < and > Arrows
   racingWheel,    // Preset 3: Interactive Steering Wheel Disc
-  xboxFull,       // Preset 4: Full Standard Xbox 360 Controller
+  xboxDrive,      // Preset 4: Universal Xbox Console Driving Cockpit
+  xboxFull,       // Preset 5: Full Standard Xbox 360 Controller
 }
 
 enum RacingInputMode { hybrid, keyboard, gamepad }
 
 class CarRacingScreen extends StatefulWidget {
-  const CarRacingScreen({super.key});
+  final RacingPreset? initialPreset;
+  const CarRacingScreen({super.key, this.initialPreset});
 
   @override
   State<CarRacingScreen> createState() => _CarRacingScreenState();
@@ -24,14 +31,20 @@ class CarRacingScreen extends StatefulWidget {
 
 class _CarRacingScreenState extends State<CarRacingScreen> with SingleTickerProviderStateMixin {
   final ConnectionService _conn = ConnectionService();
+  final TruckSoundService _sound = TruckSoundService.instance;
+  final GlobalKey<XboxDriveCockpitState> _xboxDriveKey = GlobalKey<XboxDriveCockpitState>();
+  final ValueNotifier<double> _tiltWheelAngle = ValueNotifier<double>(0.0);
 
   // Active Controller Preset & Input Mode
-  RacingPreset _preset = RacingPreset.racingStick;
+  RacingPreset _preset = RacingPreset.xboxDrive;
   RacingInputMode _inputMode = RacingInputMode.hybrid;
 
   // Custom Layout / Edit Mode
   bool _isEditMode = false;
+  bool _skipOrientationRestore = false;
   static const String _prefsLayoutKey = 'racing_custom_layout_v3';
+  static const String _prefsSettingsKey = 'racing_cockpit_settings_v2';
+  static const String _prefsPresetKey = 'racing_selected_preset_v2';
 
   // Customizable Element Offsets (default coordinates on 840x390 virtual canvas matching Images 1 & 2)
   late Map<String, Offset> _positions;
@@ -57,6 +70,21 @@ class _CarRacingScreenState extends State<CarRacingScreen> with SingleTickerProv
   };
 
   bool _gyroEnabled = false;
+  int _wheelMaxAngle = 900; // Customizable lock-to-lock (180..2160 deg / 0.5..6.0 turns)
+  int _autoCenterSpring = 75;
+  int _deadzone = 2;
+  double _nonLinearity = 1.2;
+  int _brakeStrength = 100;
+  int _tiltRange = 90;
+  double _tiltCenter = 0.0;
+  double _latestRawTilt = 0.0;
+  bool _hapticsEnabled = true;
+  int _hapticIntensity = 85;
+  bool _soundEnabled = true;
+  int _soundVolume = 80;
+  bool _snapCenterOnRelease = true;
+  XboxGearPaddleMode _paddleMode = XboxGearPaddleMode.rbLb;
+  XboxDriveOutputMode _driveOutputMode = XboxDriveOutputMode.xboxOnly;
 
   // Progressive Ramping Sensitivity (0.30 light tap -> 1.00 heavy hold over 380ms)
   static const double _initialIntensity = 0.30;
@@ -89,11 +117,13 @@ class _CarRacingScreenState extends State<CarRacingScreen> with SingleTickerProv
 
   // Wheel spring back (Mode: racingWheel)
   double _steeringAngleDeg = 0.0;
-  final double _maxSteerDeg = 720.0; // 2 full rotations left (-720°), 2 full rotations right (+720°)
   late AnimationController _springAnimCtrl;
   late Animation<double> _springAnim;
   bool _isSteeringTouched = false;
+  bool _isWheelSpringing = false;
   double _lastTouchAngle = 0.0;
+  bool _stickLeftKeyDown = false;
+  bool _stickRightKeyDown = false;
 
   // Center Touchpad State (Mouse / Camera Look)
   bool _touchpadIsMouse = false; // false = Right Stick Camera Look, true = PC Mouse
@@ -106,8 +136,13 @@ class _CarRacingScreenState extends State<CarRacingScreen> with SingleTickerProv
   @override
   void initState() {
     super.initState();
+    if (widget.initialPreset != null) {
+      _preset = widget.initialPreset!;
+    }
     _positions = Map<String, Offset>.from(_defaultPositions);
+    _conn.addListener(_onConnChanged);
     _loadCustomLayout();
+    _loadCockpitSettings();
 
     SystemChrome.setPreferredOrientations([
       DeviceOrientation.landscapeLeft,
@@ -119,30 +154,175 @@ class _CarRacingScreenState extends State<CarRacingScreen> with SingleTickerProv
       vsync: this,
       duration: const Duration(milliseconds: 220),
     );
-    _springAnim = Tween<double>(begin: 0, end: 0).animate(
-      CurvedAnimation(parent: _springAnimCtrl, curve: Curves.easeOutBack),
-    )..addListener(() {
-        if (!_isSteeringTouched && _preset == RacingPreset.racingWheel) {
-          setState(() {
-            _steeringAngleDeg = _springAnim.value;
-          });
+    _springAnim = const AlwaysStoppedAnimation<double>(0.0);
+    _springAnimCtrl.addListener(() {
+      if (!_isSteeringTouched && _preset == RacingPreset.racingWheel) {
+        setState(() {
+          _steeringAngleDeg = _springAnim.value;
+        });
+        if (!_snapCenterOnRelease) {
           _sendCarState();
         }
-      });
+      }
+    });
+    _springAnimCtrl.addStatusListener((status) {
+      if (status == AnimationStatus.completed && !_isSteeringTouched && _preset == RacingPreset.racingWheel) {
+        setState(() {
+          _steeringAngleDeg = 0.0;
+          _isWheelSpringing = false;
+        });
+        _sendCarState(overrideZeroWheel: true);
+      }
+    });
+  }
+
+  void _onConnChanged() {
+    if (mounted) setState(() {});
   }
 
   @override
   void dispose() {
     _rampTimer?.cancel();
     _springAnimCtrl.dispose();
+    _sound.stopTilt();
+    _sound.stopHorn();
+    _sound.stopEngine();
+    _conn.removeListener(_onConnChanged);
+    _tiltWheelAngle.dispose();
     _releaseAllActiveKeys();
-    SystemChrome.setPreferredOrientations([
-      DeviceOrientation.portraitUp,
-      DeviceOrientation.landscapeLeft,
-      DeviceOrientation.landscapeRight,
-    ]);
-    SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    if (!_skipOrientationRestore) {
+      SystemChrome.setPreferredOrientations([
+        DeviceOrientation.portraitUp,
+        DeviceOrientation.landscapeLeft,
+        DeviceOrientation.landscapeRight,
+      ]);
+      SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    }
     super.dispose();
+  }
+
+  Future<void> _loadCockpitSettings() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (widget.initialPreset == null) {
+        final savedPresetIdx = prefs.getInt(_prefsPresetKey);
+        if (savedPresetIdx != null && savedPresetIdx >= 0 && savedPresetIdx < RacingPreset.values.length) {
+          setState(() => _preset = RacingPreset.values[savedPresetIdx]);
+        }
+      }
+      final raw = prefs.getString(_prefsSettingsKey);
+      if (raw != null) {
+        final map = jsonDecode(raw) as Map<String, dynamic>;
+        setState(() {
+          _wheelMaxAngle = ((map['wheelMaxAngle'] as num?)?.toInt() ?? 900).clamp(180, 2160);
+          _autoCenterSpring = ((map['autoCenterSpring'] as num?)?.toInt() ?? 75).clamp(0, 100);
+          _deadzone = ((map['deadzone'] as num?)?.toInt() ?? 2).clamp(0, 15);
+          _nonLinearity = ((map['nonLinearity'] as num?)?.toDouble() ?? 1.2).clamp(1.0, 2.5);
+          _brakeStrength = ((map['brakeStrength'] as num?)?.toInt() ?? 100).clamp(20, 100);
+          _tiltRange = ((map['tiltRange'] as num?)?.toInt() ?? 90).clamp(30, 180);
+          _tiltCenter = (map['tiltCenter'] as num?)?.toDouble() ?? 0.0;
+          _hapticsEnabled = (map['hapticsEnabled'] as bool?) ?? true;
+          _hapticIntensity = ((map['hapticIntensity'] as num?)?.toInt() ?? 85).clamp(0, 100);
+          _soundEnabled = (map['soundEnabled'] as bool?) ?? true;
+          _soundVolume = ((map['soundVolume'] as num?)?.toInt() ?? 80).clamp(0, 100);
+          _snapCenterOnRelease = (map['snapCenterOnRelease'] as bool?) ?? true;
+          final pIdx = (map['paddleMode'] as num?)?.toInt() ?? 0;
+          _paddleMode = XboxGearPaddleMode.values[pIdx.clamp(0, XboxGearPaddleMode.values.length - 1)];
+          final oIdx = (map['driveOutputMode'] as num?)?.toInt() ?? 0;
+          _driveOutputMode = XboxDriveOutputMode.values[oIdx.clamp(0, XboxDriveOutputMode.values.length - 1)];
+        });
+      }
+      await _sound.setConfig(enabled: _soundEnabled, volume: _soundVolume / 100.0);
+    } catch (_) {}
+  }
+
+  Future<void> _saveCockpitSettings() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setInt(_prefsPresetKey, _preset.index);
+      await prefs.setString(
+        _prefsSettingsKey,
+        jsonEncode({
+          'wheelMaxAngle': _wheelMaxAngle,
+          'autoCenterSpring': _autoCenterSpring,
+          'deadzone': _deadzone,
+          'nonLinearity': _nonLinearity,
+          'brakeStrength': _brakeStrength,
+          'tiltRange': _tiltRange,
+          'tiltCenter': _tiltCenter,
+          'hapticsEnabled': _hapticsEnabled,
+          'hapticIntensity': _hapticIntensity,
+          'soundEnabled': _soundEnabled,
+          'soundVolume': _soundVolume,
+          'snapCenterOnRelease': _snapCenterOnRelease,
+          'paddleMode': _paddleMode.index,
+          'driveOutputMode': _driveOutputMode.index,
+        }),
+      );
+    } catch (_) {}
+  }
+
+  Future<void> _toggleTiltSteering() async {
+    HapticFeedback.mediumImpact();
+    if (!_gyroEnabled) {
+      final avail = await _sound.isTiltAvailable();
+      if (!avail) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).hideCurrentSnackBar();
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text('No gravity/motion sensor detected on this device'),
+              duration: Duration(milliseconds: 1200),
+              backgroundColor: Color(0xFF141418),
+            ),
+          );
+        }
+        return;
+      }
+      setState(() => _gyroEnabled = true);
+      _sound.startTilt((rawDeg) {
+        _latestRawTilt = rawDeg;
+        if (!_gyroEnabled || !mounted) return;
+        double delta = rawDeg - _tiltCenter;
+        if (delta > 180.0) delta -= 360.0;
+        if (delta < -180.0) delta += 360.0;
+        final double frac = (delta / _tiltRange).clamp(-1.0, 1.0);
+        final double halfLock = _wheelMaxAngle / 2.0;
+        _tiltWheelAngle.value = frac * halfLock;
+
+        if (_preset == RacingPreset.racingWheel) {
+          setState(() => _steeringAngleDeg = frac * halfLock);
+          _sendCarState();
+        } else if (_preset == RacingPreset.racingStick) {
+          setState(() => _leftStickOffset = Offset(frac * _stickRadius, _leftStickOffset.dy));
+          _sendCarState();
+        }
+      });
+    } else {
+      _sound.stopTilt();
+      setState(() {
+        _gyroEnabled = false;
+        _steeringAngleDeg = 0.0;
+      });
+      _tiltWheelAngle.value = 0.0;
+    }
+  }
+
+  void _recenterTilt() {
+    _tiltCenter = _latestRawTilt;
+    _tiltWheelAngle.value = 0.0;
+    setState(() => _steeringAngleDeg = 0.0);
+    _saveCockpitSettings();
+  }
+
+  void _switchToEts2Cockpit() {
+    HapticFeedback.mediumImpact();
+    _skipOrientationRestore = true;
+    _sound.stopTilt();
+    _releaseAllActiveKeys();
+    Navigator.of(context).pushReplacement(
+      MaterialPageRoute(builder: (_) => const TruckControllerScreen()),
+    );
   }
 
   // ---------------------------------------------------------------------------
@@ -187,6 +367,8 @@ class _CarRacingScreenState extends State<CarRacingScreen> with SingleTickerProv
   }
 
   void _releaseAllActiveKeys() {
+    _stickLeftKeyDown = false;
+    _stickRightKeyDown = false;
     if (_conn.isConnected) {
       _conn.sendKey('left', action: 'up');
       _conn.sendKey('right', action: 'up');
@@ -244,7 +426,7 @@ class _CarRacingScreenState extends State<CarRacingScreen> with SingleTickerProv
   // ---------------------------------------------------------------------------
   // State Dispatcher (XInput Gamepad + PC Keyboard)
   // ---------------------------------------------------------------------------
-  void _sendCarState() {
+  void _sendCarState({bool overrideZeroWheel = false}) {
     if (!_conn.isConnected) return;
 
     double lx = 0.0;
@@ -256,7 +438,17 @@ class _CarRacingScreenState extends State<CarRacingScreen> with SingleTickerProv
       lx = (_leftStickOffset.dx / _stickRadius).clamp(-1.0, 1.0);
       ly = -(_leftStickOffset.dy / _stickRadius).clamp(-1.0, 1.0);
     } else if (_preset == RacingPreset.racingWheel) {
-      lx = (_steeringAngleDeg / _maxSteerDeg).clamp(-1.0, 1.0);
+      if (overrideZeroWheel || (_isWheelSpringing && _snapCenterOnRelease && !_isSteeringTouched)) {
+        lx = 0.0;
+      } else {
+        final halfLock = max(1.0, _wheelMaxAngle / 2.0);
+        final raw = (_steeringAngleDeg / halfLock).clamp(-1.0, 1.0);
+        final dz = _deadzone / 100.0;
+        final mag = raw.abs();
+        lx = mag <= dz
+            ? 0.0
+            : raw.sign * pow(((mag - dz) / (1.0 - dz)).clamp(0.0, 1.0), _nonLinearity).toDouble();
+      }
     } else if (_preset == RacingPreset.racingArrows) {
       if (_steerLeftPressed && !_steerRightPressed) {
         lx = -_steerLeftIntensity;
@@ -295,14 +487,18 @@ class _CarRacingScreenState extends State<CarRacingScreen> with SingleTickerProv
     // Keyboard mode left/right arrow simulation for joystick
     if ((_preset == RacingPreset.racingStick || _preset == RacingPreset.xboxFull) &&
         (_inputMode == RacingInputMode.keyboard || _inputMode == RacingInputMode.hybrid)) {
-      if (lx < -0.3 && !_steerLeftPressed) {
+      if (lx < -0.3 && !_stickLeftKeyDown) {
+        _stickLeftKeyDown = true;
         _conn.sendKey('left', action: 'down');
-      } else if (lx >= -0.3 && _steerLeftPressed) {
+      } else if (lx >= -0.3 && _stickLeftKeyDown) {
+        _stickLeftKeyDown = false;
         _conn.sendKey('left', action: 'up');
       }
-      if (lx > 0.3 && !_steerRightPressed) {
+      if (lx > 0.3 && !_stickRightKeyDown) {
+        _stickRightKeyDown = true;
         _conn.sendKey('right', action: 'down');
-      } else if (lx <= 0.3 && _steerRightPressed) {
+      } else if (lx <= 0.3 && _stickRightKeyDown) {
+        _stickRightKeyDown = false;
         _conn.sendKey('right', action: 'up');
       }
     }
@@ -726,19 +922,23 @@ class _CarRacingScreenState extends State<CarRacingScreen> with SingleTickerProv
         HapticFeedback.selectionClick();
         onTap();
       },
-      borderRadius: BorderRadius.circular(10),
+      borderRadius: BorderRadius.circular(12),
       child: Container(
         width: 116,
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
         decoration: BoxDecoration(
-          color: const Color(0xFF141416),
-          borderRadius: BorderRadius.circular(10),
-          border: Border.all(color: color ?? const Color(0xFF27272A), width: 1.2),
+          gradient: const LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: [Color(0xFF191920), Color(0xFF0C0C10)],
+          ),
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: color ?? Colors.white.withValues(alpha: 0.14), width: 1.1),
         ),
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(icon, color: color ?? const Color(0xFF38BDF8), size: 16),
+            Icon(icon, color: color ?? Colors.white, size: 16),
             const SizedBox(width: 8),
             Expanded(
               child: Text(
@@ -759,418 +959,490 @@ class _CarRacingScreenState extends State<CarRacingScreen> with SingleTickerProv
   }
 
   // ---------------------------------------------------------------------------
-  // MAIN BUILD ROOT
+  // MAIN BUILD ROOT (Unified Home Dark Neumorphic Frame + Top-Right Presets)
   // ---------------------------------------------------------------------------
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      backgroundColor: const Color(0xFF000000), // AMOLED True Black
-      body: SafeArea(
-        child: LayoutBuilder(
-          builder: (context, constraints) {
-            return FittedBox(
-              fit: BoxFit.contain,
-              alignment: Alignment.center,
-              child: SizedBox(
-                width: 840,
-                height: 390,
-                child: Stack(
-                  clipBehavior: Clip.none,
-                  children: [
-                    // TOP BAR: Mode Selector, Input Mode Pill, Edit Layout Toggle, Latency
-                    _buildTopHeader(),
+      backgroundColor: NeuColors.bgBottom,
+      body: NeuBackground(
+        child: SafeArea(
+          child: Column(
+            children: [
+              _buildTopHeader(),
+              Container(height: 1, color: Colors.white.withValues(alpha: 0.08)),
+              Expanded(
+                child: _preset == RacingPreset.xboxDrive
+                    ? XboxDriveCockpit(
+                        key: _xboxDriveKey,
+                        conn: _conn,
+                        wheelMaxAngle: _wheelMaxAngle,
+                        autoCenterSpring: _autoCenterSpring,
+                        deadzone: _deadzone,
+                        nonLinearity: _nonLinearity,
+                        brakeStrength: _brakeStrength,
+                        tiltSteering: _gyroEnabled,
+                        snapCenterOnRelease: _snapCenterOnRelease,
+                        tiltWheelAngle: _tiltWheelAngle,
+                        hapticsEnabled: _hapticsEnabled,
+                        hapticIntensity: _hapticIntensity,
+                        soundEnabled: _soundEnabled,
+                        paddleMode: _paddleMode,
+                        outputMode: _driveOutputMode,
+                        onToggleTilt: _toggleTiltSteering,
+                        onRecenter: _recenterTilt,
+                        onCyclePaddleMode: () {
+                          setState(() => _paddleMode = _paddleMode.next());
+                          _saveCockpitSettings();
+                        },
+                        onCycleOutputMode: () {
+                          setState(() => _driveOutputMode = _driveOutputMode.next());
+                          _releaseAllActiveKeys();
+                          _saveCockpitSettings();
+                        },
+                        onOpenSettings: _showCockpitSettingsDialog,
+                      )
+                    : LayoutBuilder(
+                        builder: (context, constraints) {
+                          return FittedBox(
+                            fit: BoxFit.contain,
+                            alignment: Alignment.center,
+                            child: SizedBox(
+                              width: 840,
+                              height: 390,
+                              child: Stack(
+                                clipBehavior: Clip.none,
+                                children: [
+                                  // ================= DRAGGABLE / CUSTOMIZABLE ELEMENTS =================
+                                  // 1. Steering Cluster (Stick, Arrows, or Wheel)
+                                  if (_preset != RacingPreset.xboxFull)
+                                    _buildDraggableWidget(
+                                      keyId: 'steering',
+                                      child: _buildSteeringSection(),
+                                    ),
 
-                    // ================= DRAGGABLE / CUSTOMIZABLE ELEMENTS =================
-                    // 1. Steering Cluster (Stick, Arrows, or Wheel)
-                    if (_preset != RacingPreset.xboxFull)
-                      _buildDraggableWidget(
-                        keyId: 'steering',
-                        child: _buildSteeringSection(),
-                      ),
+                                  // 2. Clutch / Secondary Pedal
+                                  if (_preset != RacingPreset.xboxFull)
+                                    _buildDraggableWidget(
+                                      keyId: 'clutch',
+                                      child: _buildClutchPedalButton(),
+                                    ),
 
-                    // 2. Clutch / Secondary Pedal
-                    if (_preset != RacingPreset.xboxFull)
-                      _buildDraggableWidget(
-                        keyId: 'clutch',
-                        child: _buildClutchPedalButton(),
-                      ),
+                                  // 3. Nitro / Boost Lightning Button
+                                  if (_preset != RacingPreset.xboxFull)
+                                    _buildDraggableWidget(
+                                      keyId: 'nitro',
+                                      child: _buildRoundButton(
+                                        size: 60,
+                                        icon: Icons.bolt,
+                                        iconColor: _nitroPressed ? Colors.black : const Color(0xFFD4D4DC),
+                                        isPressed: _nitroPressed,
+                                        glowColor: Colors.white,
+                                        onDown: _onNitroDown,
+                                        onUp: _onNitroUp,
+                                      ),
+                                    ),
 
-                    // 3. Nitro / Boost Lightning Button
-                    if (_preset != RacingPreset.xboxFull)
-                      _buildDraggableWidget(
-                        keyId: 'nitro',
-                        child: _buildRoundButton(
-                          size: 60,
-                          icon: Icons.bolt,
-                          iconColor: _nitroPressed ? const Color(0xFF38BDF8) : const Color(0xFFD4D4D8),
-                          isPressed: _nitroPressed,
-                          glowColor: const Color(0xFF38BDF8),
-                          onDown: _onNitroDown,
-                          onUp: _onNitroUp,
-                        ),
-                      ),
+                                  // 4. LB Shoulder Button
+                                  _buildDraggableWidget(
+                                    keyId: 'lb',
+                                    child: _buildRoundButton(
+                                      size: 56,
+                                      label: 'LB',
+                                      isPressed: _gamepadButtons.contains('LB'),
+                                      onDown: () => _onShoulder('LB', true),
+                                      onUp: () => _onShoulder('LB', false),
+                                    ),
+                                  ),
 
-                    // 4. LB Shoulder Button
-                    _buildDraggableWidget(
-                      keyId: 'lb',
-                      child: _buildRoundButton(
-                        size: 56,
-                        label: 'LB',
-                        isPressed: _gamepadButtons.contains('LB'),
-                        onDown: () => _onShoulder('LB', true),
-                        onUp: () => _onShoulder('LB', false),
-                      ),
-                    ),
+                                  // 5. RB Shoulder Button
+                                  _buildDraggableWidget(
+                                    keyId: 'rb',
+                                    child: _buildRoundButton(
+                                      size: 56,
+                                      label: 'RB',
+                                      isPressed: _gamepadButtons.contains('RB'),
+                                      onDown: () => _onShoulder('RB', true),
+                                      onUp: () => _onShoulder('RB', false),
+                                    ),
+                                  ),
 
-                    // 5. RB Shoulder Button
-                    _buildDraggableWidget(
-                      keyId: 'rb',
-                      child: _buildRoundButton(
-                        size: 56,
-                        label: 'RB',
-                        isPressed: _gamepadButtons.contains('RB'),
-                        onDown: () => _onShoulder('RB', true),
-                        onUp: () => _onShoulder('RB', false),
-                      ),
-                    ),
+                                  // 6. Handbrake / Drift Lever Button
+                                  if (_preset != RacingPreset.xboxFull)
+                                    _buildDraggableWidget(
+                                      keyId: 'handbrake',
+                                      child: _buildHandbrakeButton(),
+                                    ),
 
-                    // 6. Handbrake / Drift Lever Button
-                    if (_preset != RacingPreset.xboxFull)
-                      _buildDraggableWidget(
-                        keyId: 'handbrake',
-                        child: _buildHandbrakeButton(),
-                      ),
+                                  // 7. Gear Shifters (Shift Up & Shift Down)
+                                  if (_preset != RacingPreset.xboxFull)
+                                    _buildDraggableWidget(
+                                      keyId: 'shifters',
+                                      child: Column(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          _buildMicroGearButton(
+                                            icon: Icons.keyboard_arrow_up,
+                                            onTap: () => _shiftGear(true),
+                                          ),
+                                          const SizedBox(height: 12),
+                                          _buildMicroGearButton(
+                                            icon: Icons.keyboard_arrow_down,
+                                            onTap: () => _shiftGear(false),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
 
-                    // 7. Gear Shifters (Shift Up & Shift Down)
-                    if (_preset != RacingPreset.xboxFull)
-                      _buildDraggableWidget(
-                        keyId: 'shifters',
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            _buildMicroGearButton(icon: Icons.keyboard_arrow_up, onTap: () => _shiftGear(true)),
-                            const SizedBox(height: 12),
-                            _buildMicroGearButton(icon: Icons.keyboard_arrow_down, onTap: () => _shiftGear(false)),
-                          ],
-                        ),
-                      ),
+                                  // 8. Progressive Brake Pedal
+                                  if (_preset != RacingPreset.xboxFull)
+                                    _buildDraggableWidget(
+                                      keyId: 'brake',
+                                      child: _buildProgressiveBrakePedal(),
+                                    ),
 
-                    // 8. Progressive Brake Pedal
-                    if (_preset != RacingPreset.xboxFull)
-                      _buildDraggableWidget(
-                        keyId: 'brake',
-                        child: _buildProgressiveBrakePedal(),
-                      ),
+                                  // 9. Progressive Accelerator / Gas Pedal
+                                  if (_preset != RacingPreset.xboxFull)
+                                    _buildDraggableWidget(
+                                      keyId: 'gas',
+                                      child: _buildProgressiveGasPedal(),
+                                    ),
 
-                    // 9. Progressive Accelerator / Gas Pedal
-                    if (_preset != RacingPreset.xboxFull)
-                      _buildDraggableWidget(
-                        keyId: 'gas',
-                        child: _buildProgressiveGasPedal(),
-                      ),
+                                  // 10. Center Navigation & Gyro Action Buttons
+                                  if (_preset != RacingPreset.xboxFull)
+                                    _buildDraggableWidget(
+                                      keyId: 'center_actions',
+                                      child: _buildCenterActionButtons(),
+                                    ),
 
-                    // 10. Center Navigation & Gyro Action Buttons (Images 1 & 2)
-                    if (_preset != RacingPreset.xboxFull)
-                      _buildDraggableWidget(
-                        keyId: 'center_actions',
-                        child: _buildCenterActionButtons(),
-                      ),
+                                  // 11. Center Touchpad (Mouse Rub / 360 Camera Look Surface)
+                                  if (_preset != RacingPreset.xboxFull)
+                                    _buildDraggableWidget(
+                                      keyId: 'touchpad',
+                                      child: _buildCenterTouchpad(),
+                                    ),
 
-                    // 11. Center Touchpad (Mouse Rub / 360 Camera Look Surface)
-                    if (_preset != RacingPreset.xboxFull)
-                      _buildDraggableWidget(
-                        keyId: 'touchpad',
-                        child: _buildCenterTouchpad(),
-                      ),
+                                  // 12. Quick Actions "Q" Button
+                                  if (_preset != RacingPreset.xboxFull)
+                                    _buildDraggableWidget(
+                                      keyId: 'q_menu',
+                                      child: _buildQuickMenuTrigger(),
+                                    ),
 
-                    // 11. Quick Actions "Q" Button
-                    if (_preset != RacingPreset.xboxFull)
-                      _buildDraggableWidget(
-                        keyId: 'q_menu',
-                        child: _buildQuickMenuTrigger(),
-                      ),
+                                  // 13. Camera Zoom Cluster (+ and -)
+                                  if (_preset != RacingPreset.xboxFull)
+                                    _buildDraggableWidget(
+                                      keyId: 'zoom',
+                                      child: _buildZoomCluster(),
+                                    ),
 
-                    // 12. Camera Zoom Cluster (+ and -)
-                    if (_preset != RacingPreset.xboxFull)
-                      _buildDraggableWidget(
-                        keyId: 'zoom',
-                        child: _buildZoomCluster(),
-                      ),
+                                  // 14. Camera Angle View Switcher (Y) & Rear Cam
+                                  if (_preset != RacingPreset.xboxFull)
+                                    _buildDraggableWidget(
+                                      keyId: 'cam_view',
+                                      child: _buildCameraAngleCluster(),
+                                    ),
 
-                    // 13. Camera Angle View Switcher (Y) & Rear Cam
-                    if (_preset != RacingPreset.xboxFull)
-                      _buildDraggableWidget(
-                        keyId: 'cam_view',
-                        child: _buildCameraAngleCluster(),
-                      ),
+                                  // ================= FULL XBOX CONTROLLER PRESET ELEMENTS =================
+                                  if (_preset == RacingPreset.xboxFull) ...[
+                                    _buildDraggableWidget(
+                                      keyId: 'steering',
+                                      child: _buildXboxStick(isLeft: true),
+                                    ),
+                                    _buildDraggableWidget(
+                                      keyId: 'xbox_dpad',
+                                      child: _buildXboxDpad(),
+                                    ),
+                                    _buildDraggableWidget(
+                                      keyId: 'xbox_rstick',
+                                      child: _buildXboxStick(isLeft: false),
+                                    ),
+                                    _buildDraggableWidget(
+                                      keyId: 'xbox_abxy',
+                                      child: _buildXboxAbxyCluster(),
+                                    ),
+                                    _buildDraggableWidget(
+                                      keyId: 'brake',
+                                      child: _buildRoundButton(
+                                        size: 64,
+                                        label: 'LT',
+                                        isPressed: _brakePressed,
+                                        onDown: _onBrakeDown,
+                                        onUp: _onBrakeUp,
+                                      ),
+                                    ),
+                                    _buildDraggableWidget(
+                                      keyId: 'gas',
+                                      child: _buildRoundButton(
+                                        size: 64,
+                                        label: 'RT',
+                                        isPressed: _gasPressed,
+                                        onDown: _onGasDown,
+                                        onUp: _onGasUp,
+                                      ),
+                                    ),
+                                  ],
 
-                    // ================= FULL XBOX CONTROLLER PRESET ELEMENTS =================
-                    if (_preset == RacingPreset.xboxFull) ...[
-                      // Left Thumbstick
-                      _buildDraggableWidget(
-                        keyId: 'steering',
-                        child: _buildXboxStick(isLeft: true),
+                                  // Top Status HUD
+                                  Positioned(
+                                    top: 10,
+                                    left: 270,
+                                    right: 270,
+                                    child: _buildCenterHud(),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          );
+                        },
                       ),
-                      // D-Pad
-                      _buildDraggableWidget(
-                        keyId: 'xbox_dpad',
-                        child: _buildXboxDpad(),
-                      ),
-                      // Right Thumbstick (Camera Look)
-                      _buildDraggableWidget(
-                        keyId: 'xbox_rstick',
-                        child: _buildXboxStick(isLeft: false),
-                      ),
-                      // ABXY Cluster
-                      _buildDraggableWidget(
-                        keyId: 'xbox_abxy',
-                        child: _buildXboxAbxyCluster(),
-                      ),
-                      // LT & RT Analog Trigger Buttons
-                      _buildDraggableWidget(
-                        keyId: 'brake',
-                        child: _buildRoundButton(
-                          size: 64,
-                          label: 'LT',
-                          isPressed: _brakePressed,
-                          onDown: _onBrakeDown,
-                          onUp: _onBrakeUp,
-                        ),
-                      ),
-                      _buildDraggableWidget(
-                        keyId: 'gas',
-                        child: _buildRoundButton(
-                          size: 64,
-                          label: 'RT',
-                          isPressed: _gasPressed,
-                          onDown: _onGasDown,
-                          onUp: _onGasUp,
-                        ),
-                      ),
-                    ],
-
-                    // Top Status HUD (Gear, Speed, Ramping Readout)
-                    Positioned(
-                      top: 48,
-                      left: 270,
-                      right: 270,
-                      child: _buildCenterHud(),
-                    ),
-                  ],
-                ),
               ),
-            );
-          },
+            ],
+          ),
         ),
       ),
     );
   }
 
   // ---------------------------------------------------------------------------
-  // Top Header: Presets, Input Mode Pill, Edit Mode Toggle
+  // Top Header: Monochrome Dark Neumorphic + Top-Right Preset Selector Pills
   // ---------------------------------------------------------------------------
   Widget _buildTopHeader() {
-    return Positioned(
-      top: 10,
-      left: 14,
-      right: 14,
+    final bool isConn = _conn.isConnected;
+
+    return Container(
+      height: 46,
+      color: TruckColors.headerBg,
+      padding: const EdgeInsets.symmetric(horizontal: 10),
       child: Row(
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
         children: [
-          // Exit button
-          InkWell(
+          // Back / Home Pill
+          GestureDetector(
             onTap: () => Navigator.of(context).pop(),
-            borderRadius: BorderRadius.circular(16),
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-              decoration: BoxDecoration(
-                color: const Color(0xFF141416),
-                borderRadius: BorderRadius.circular(16),
-                border: Border.all(color: const Color(0xFF27272A)),
-              ),
+            child: NeuWell(
+              borderRadius: 12,
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
               child: const Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  Icon(Icons.arrow_back, color: Color(0xFF71717A), size: 13),
-                  SizedBox(width: 4),
+                  Icon(Icons.arrow_back_ios_new_rounded, color: Colors.white, size: 12),
+                  SizedBox(width: 5),
                   Text(
                     'EXIT',
                     style: TextStyle(
-                      color: Color(0xFFA1A1AA),
-                      fontSize: 9.5,
-                      fontWeight: FontWeight.bold,
-                      letterSpacing: 0.5,
+                      color: Colors.white,
+                      fontSize: 10,
+                      fontWeight: FontWeight.w800,
+                      letterSpacing: 0.6,
                     ),
                   ),
                 ],
               ),
             ),
           ),
+          const SizedBox(width: 8),
 
-          // Top Center: Preset Dots (Stick, Wheel, Arrows) + Wi-Fi Broadcast Icon (Matching Images 1 & 2)
-          Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              _buildPresetDot(RacingPreset.racingStick, 'STICK (PRESET 1)'),
-              const SizedBox(width: 26),
-              _buildPresetDot(RacingPreset.racingWheel, 'WHEEL'),
-              const SizedBox(width: 26),
-              _buildPresetDot(RacingPreset.racingArrows, 'ARROWS (PRESET 2)'),
-              const SizedBox(width: 26),
-              // Wi-Fi Broadcast Icon ((•))
-              Container(
-                width: 22,
-                height: 22,
-                alignment: Alignment.center,
-                child: Icon(
-                  Icons.wifi_tethering,
-                  color: _conn.isConnected ? const Color(0xFFD4D4D8) : const Color(0xFF52525B),
-                  size: 16,
-                ),
-              ),
-            ],
-          ),
-
-          // Right Controls: Edit Layout Toggle & Input Mode Pill
-          Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              // Edit Layout Mode Button
-              InkWell(
-                onTap: () {
-                  HapticFeedback.mediumImpact();
-                  setState(() {
-                    _isEditMode = !_isEditMode;
-                  });
-                  if (!_isEditMode) {
-                    _saveCustomLayout();
-                  }
-                },
-                borderRadius: BorderRadius.circular(14),
-                child: Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+          // Monochrome Connection / Latency Pill
+          NeuWell(
+            borderRadius: 12,
+            lit: isConn,
+            padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Container(
+                  width: 6,
+                  height: 6,
                   decoration: BoxDecoration(
-                    color: _isEditMode ? const Color(0xFF38BDF8).withAlpha(40) : const Color(0xFF141416),
-                    borderRadius: BorderRadius.circular(14),
-                    border: Border.all(
-                      color: _isEditMode ? const Color(0xFF38BDF8) : const Color(0xFF27272A),
-                    ),
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(
-                        _isEditMode ? Icons.check : Icons.tune,
-                        color: _isEditMode ? const Color(0xFF38BDF8) : const Color(0xFFA1A1AA),
-                        size: 12,
-                      ),
-                      const SizedBox(width: 5),
-                      Text(
-                        _isEditMode ? 'DONE (SAVE)' : 'EDIT LAYOUT',
-                        style: TextStyle(
-                          color: _isEditMode ? const Color(0xFF38BDF8) : const Color(0xFFD4D4D8),
-                          fontSize: 9,
-                          fontWeight: FontWeight.w800,
-                        ),
-                      ),
-                    ],
+                    shape: BoxShape.circle,
+                    color: isConn ? Colors.white : NeuColors.textMuted,
                   ),
                 ),
-              ),
-
-              if (_isEditMode) ...[
-                const SizedBox(width: 8),
-                InkWell(
-                  onTap: _resetLayoutToDefaults,
-                  borderRadius: BorderRadius.circular(14),
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFF221618),
-                      borderRadius: BorderRadius.circular(14),
-                      border: Border.all(color: const Color(0xFF882222)),
-                    ),
-                    child: const Text(
-                      'RESET',
-                      style: TextStyle(
-                        color: Color(0xFFEF4444),
-                        fontSize: 9,
-                        fontWeight: FontWeight.w800,
-                      ),
-                    ),
+                const SizedBox(width: 6),
+                Text(
+                  isConn ? '${_conn.latencyMs}ms' : 'OFFLINE',
+                  style: TextStyle(
+                    fontFamily: 'monospace',
+                    fontSize: 10,
+                    fontWeight: FontWeight.w700,
+                    color: isConn ? Colors.white : NeuColors.textSecondary,
                   ),
                 ),
               ],
+            ),
+          ),
+          const SizedBox(width: 8),
 
-              const SizedBox(width: 10),
+          // Top-Right Scrollable Preset Bar + Tools
+          Expanded(
+            child: Align(
+              alignment: Alignment.centerRight,
+              child: SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    // Preset Switcher Pill Group (STICK · ARROWS · WHEEL · DRIVE · PAD · ETS2)
+                    NeuWell(
+                      borderRadius: 12,
+                      padding: const EdgeInsets.all(3),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          _buildPresetPill(RacingPreset.racingStick, 'STICK'),
+                          _buildPresetPill(RacingPreset.racingArrows, 'ARROWS'),
+                          _buildPresetPill(RacingPreset.racingWheel, 'WHEEL'),
+                          _buildPresetPill(RacingPreset.xboxDrive, 'DRIVE'),
+                          _buildPresetPill(RacingPreset.xboxFull, 'PAD'),
+                          _buildEts2Pill(),
+                        ],
+                      ),
+                    ),
 
-              // Input Mode Pill (HYBRID / PC KEYS / GAMEPAD)
-              InkWell(
-                onTap: () {
-                  HapticFeedback.selectionClick();
-                  setState(() {
-                    if (_inputMode == RacingInputMode.hybrid) {
-                      _inputMode = RacingInputMode.keyboard;
-                    } else if (_inputMode == RacingInputMode.keyboard) {
-                      _inputMode = RacingInputMode.gamepad;
-                    } else {
-                      _inputMode = RacingInputMode.hybrid;
-                    }
-                  });
-                  _releaseAllActiveKeys();
-                },
-                borderRadius: BorderRadius.circular(14),
-                child: Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                  decoration: BoxDecoration(
-                    color: const Color(0xFF141416),
-                    borderRadius: BorderRadius.circular(14),
-                    border: Border.all(color: const Color(0xFF27272A)),
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Container(
-                        width: 6,
-                        height: 6,
-                        decoration: BoxDecoration(
-                          color: _conn.isConnected ? const Color(0xFF10B981) : const Color(0xFFEF4444),
-                          shape: BoxShape.circle,
+                    if (_preset != RacingPreset.xboxDrive) ...[
+                      const SizedBox(width: 6),
+                      GestureDetector(
+                        onTap: () {
+                          HapticFeedback.mediumImpact();
+                          setState(() => _isEditMode = !_isEditMode);
+                          if (!_isEditMode) _saveCustomLayout();
+                        },
+                        child: Container(
+                          height: 30,
+                          padding: const EdgeInsets.symmetric(horizontal: 10),
+                          decoration: BoxDecoration(
+                            color: _isEditMode ? Colors.white : TruckColors.stepBg,
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(
+                              color: _isEditMode ? Colors.white : TruckColors.border,
+                            ),
+                          ),
+                          alignment: Alignment.center,
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                _isEditMode ? Icons.check : Icons.open_with_rounded,
+                                color: _isEditMode ? Colors.black : Colors.white,
+                                size: 12,
+                              ),
+                              const SizedBox(width: 4),
+                              Text(
+                                _isEditMode ? 'SAVE' : 'EDIT',
+                                style: TextStyle(
+                                  color: _isEditMode ? Colors.black : Colors.white,
+                                  fontSize: 9.5,
+                                  fontWeight: FontWeight.w800,
+                                ),
+                              ),
+                            ],
+                          ),
                         ),
                       ),
+                      if (_isEditMode) ...[
+                        const SizedBox(width: 5),
+                        GestureDetector(
+                          onTap: _resetLayoutToDefaults,
+                          child: Container(
+                            height: 30,
+                            padding: const EdgeInsets.symmetric(horizontal: 9),
+                            decoration: BoxDecoration(
+                              color: const Color(0xFF201014),
+                              borderRadius: BorderRadius.circular(10),
+                              border: Border.all(color: TruckColors.red500),
+                            ),
+                            alignment: Alignment.center,
+                            child: const Text(
+                              'RESET',
+                              style: TextStyle(
+                                color: TruckColors.red500,
+                                fontSize: 9.5,
+                                fontWeight: FontWeight.w800,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
                       const SizedBox(width: 6),
-                      Text(
-                        _inputMode == RacingInputMode.hybrid
-                            ? 'HYBRID'
-                            : _inputMode == RacingInputMode.keyboard
-                                ? 'PC KEYS'
-                                : 'GAMEPAD',
-                        style: const TextStyle(
-                          color: Color(0xFFE4E4E7),
-                          fontSize: 9,
-                          fontWeight: FontWeight.w700,
-                          letterSpacing: 0.5,
+                      GestureDetector(
+                        onTap: () {
+                          HapticFeedback.selectionClick();
+                          setState(() {
+                            if (_inputMode == RacingInputMode.hybrid) {
+                              _inputMode = RacingInputMode.keyboard;
+                            } else if (_inputMode == RacingInputMode.keyboard) {
+                              _inputMode = RacingInputMode.gamepad;
+                            } else {
+                              _inputMode = RacingInputMode.hybrid;
+                            }
+                          });
+                          _releaseAllActiveKeys();
+                        },
+                        child: Container(
+                          height: 30,
+                          padding: const EdgeInsets.symmetric(horizontal: 9),
+                          decoration: BoxDecoration(
+                            color: TruckColors.stepBg,
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(color: TruckColors.border),
+                          ),
+                          alignment: Alignment.center,
+                          child: Text(
+                            _inputMode == RacingInputMode.hybrid
+                                ? 'HYBRID'
+                                : _inputMode == RacingInputMode.keyboard
+                                    ? 'KEYS'
+                                    : 'XBOX',
+                            style: const TextStyle(
+                              fontFamily: 'monospace',
+                              color: Colors.white,
+                              fontSize: 9.5,
+                              fontWeight: FontWeight.w800,
+                            ),
+                          ),
                         ),
                       ),
                     ],
-                  ),
+
+                    const SizedBox(width: 6),
+                    Tooltip(
+                      message: 'Wheel Lock & Driving Settings',
+                      child: GestureDetector(
+                        onTap: () {
+                          HapticFeedback.selectionClick();
+                          _showCockpitSettingsDialog();
+                        },
+                        child: Container(
+                          width: 32,
+                          height: 30,
+                          decoration: BoxDecoration(
+                            color: TruckColors.stepBg,
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(color: TruckColors.border),
+                          ),
+                          child: const Icon(Icons.settings_outlined, color: Colors.white, size: 16),
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
               ),
-            ],
+            ),
           ),
         ],
       ),
     );
   }
 
-  Widget _buildPresetDot(RacingPreset p, String label) {
+  Widget _buildPresetPill(RacingPreset p, String label) {
     final bool isActive = _preset == p;
-
     return GestureDetector(
       onTap: () {
+        if (_preset == p) return;
         HapticFeedback.selectionClick();
         setState(() {
           _preset = p;
+          _isEditMode = false;
           _leftStickOffset = Offset.zero;
           _rightStickOffset = Offset.zero;
           _steeringAngleDeg = 0.0;
@@ -1179,34 +1451,317 @@ class _CarRacingScreenState extends State<CarRacingScreen> with SingleTickerProv
           _steerLeftIntensity = 0.0;
           _steerRightIntensity = 0.0;
         });
+        _tiltWheelAngle.value = 0.0;
+        _xboxDriveKey.currentState?.neutralizeAll();
         _releaseAllActiveKeys();
+        _saveCockpitSettings();
       },
-      behavior: HitTestBehavior.opaque,
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 140),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+        margin: const EdgeInsets.symmetric(horizontal: 1),
+        decoration: BoxDecoration(
+          color: isActive ? Colors.white : Colors.transparent,
+          borderRadius: BorderRadius.circular(9),
+        ),
+        child: Text(
+          label,
+          style: TextStyle(
+            fontFamily: 'monospace',
+            fontSize: 9.5,
+            fontWeight: FontWeight.w800,
+            color: isActive ? Colors.black : NeuColors.textSecondary,
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildEts2Pill() {
+    return GestureDetector(
+      onTap: _switchToEts2Cockpit,
       child: Container(
-        width: 22,
-        height: 22,
-        alignment: Alignment.center,
-        child: Container(
-          width: 14,
-          height: 14,
-          decoration: BoxDecoration(
-            shape: BoxShape.circle,
-            border: Border.all(
-              color: isActive ? Colors.white : const Color(0xFF71717A),
-              width: 1.6,
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+        margin: const EdgeInsets.symmetric(horizontal: 1),
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(9),
+        ),
+        child: const Text(
+          'ETS2',
+          style: TextStyle(
+            fontFamily: 'monospace',
+            fontSize: 9.5,
+            fontWeight: FontWeight.w800,
+            color: NeuColors.textSecondary,
+          ),
+        ),
+      ),
+    );
+  }
+
+  void _showCockpitSettingsDialog() {
+    showDialog(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlg) => AlertDialog(
+          backgroundColor: TruckColors.panelBg,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(18),
+            side: BorderSide(color: Colors.white.withValues(alpha: 0.14)),
+          ),
+          title: const Text(
+            'Driving & Wheel Lock Settings',
+            style: TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.w800),
+          ),
+          content: SizedBox(
+            width: 450,
+            height: 310,
+            child: SingleChildScrollView(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  WheelLockSelector(
+                    wheelMaxAngle: _wheelMaxAngle,
+                    onChanged: (deg) {
+                      final double halfLock = deg / 2.0;
+                      setState(() {
+                        _wheelMaxAngle = deg;
+                        _steeringAngleDeg = _steeringAngleDeg.clamp(-halfLock, halfLock);
+                      });
+                      setDlg(() {});
+                      _saveCockpitSettings();
+                    },
+                  ),
+                  const SizedBox(height: 10),
+                  const Text(
+                    'GEAR SHIFT PADDLE MAPPING (XBOX)',
+                    style: TextStyle(
+                      fontFamily: 'monospace',
+                      fontSize: 11,
+                      fontWeight: FontWeight.w800,
+                      color: Colors.white,
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: XboxGearPaddleMode.values.map((m) {
+                      final bool sel = m == _paddleMode;
+                      return ChoiceChip(
+                        label: Text(
+                          m.label,
+                          style: TextStyle(
+                            color: sel ? Colors.black : TruckColors.slate300,
+                            fontSize: 10.5,
+                            fontWeight: sel ? FontWeight.w800 : FontWeight.w600,
+                          ),
+                        ),
+                        selected: sel,
+                        selectedColor: Colors.white,
+                        backgroundColor: TruckColors.stepBg,
+                        onSelected: (_) {
+                          setState(() => _paddleMode = m);
+                          setDlg(() {});
+                          _saveCockpitSettings();
+                        },
+                      );
+                    }).toList(),
+                  ),
+                  const SizedBox(height: 10),
+                  const Text(
+                    'PEDAL & OUTPUT MODE',
+                    style: TextStyle(
+                      fontFamily: 'monospace',
+                      fontSize: 11,
+                      fontWeight: FontWeight.w800,
+                      color: Colors.white,
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: XboxDriveOutputMode.values.map((m) {
+                      final bool sel = m == _driveOutputMode;
+                      return ChoiceChip(
+                        label: Text(
+                          m.label,
+                          style: TextStyle(
+                            color: sel ? Colors.black : TruckColors.slate300,
+                            fontSize: 10.5,
+                            fontWeight: sel ? FontWeight.w800 : FontWeight.w600,
+                          ),
+                        ),
+                        selected: sel,
+                        selectedColor: Colors.white,
+                        backgroundColor: TruckColors.stepBg,
+                        onSelected: (_) {
+                          setState(() => _driveOutputMode = m);
+                          setDlg(() {});
+                          _releaseAllActiveKeys();
+                          _saveCockpitSettings();
+                        },
+                      );
+                    }).toList(),
+                  ),
+                  const SizedBox(height: 10),
+                  Text('Auto-center spring: $_autoCenterSpring%', style: const TextStyle(color: TruckColors.slate300, fontSize: 12)),
+                  Slider(
+                    value: _autoCenterSpring.toDouble(),
+                    min: 0,
+                    max: 100,
+                    activeColor: Colors.white,
+                    onChanged: (v) {
+                      setState(() => _autoCenterSpring = v.round());
+                      setDlg(() {});
+                    },
+                    onChangeEnd: (_) => _saveCockpitSettings(),
+                  ),
+                  Text('Center deadzone: $_deadzone%', style: const TextStyle(color: TruckColors.slate300, fontSize: 12)),
+                  Slider(
+                    value: _deadzone.toDouble(),
+                    min: 0,
+                    max: 15,
+                    activeColor: Colors.white,
+                    onChanged: (v) {
+                      setState(() => _deadzone = v.round());
+                      setDlg(() {});
+                    },
+                    onChangeEnd: (_) => _saveCockpitSettings(),
+                  ),
+                  Text('Steering curve: ${_nonLinearity.toStringAsFixed(1)}x', style: const TextStyle(color: TruckColors.slate300, fontSize: 12)),
+                  Slider(
+                    value: _nonLinearity,
+                    min: 1.0,
+                    max: 2.5,
+                    divisions: 15,
+                    activeColor: Colors.white,
+                    onChanged: (v) {
+                      setState(() => _nonLinearity = v);
+                      setDlg(() {});
+                    },
+                    onChangeEnd: (_) => _saveCockpitSettings(),
+                  ),
+                  Text('Max Brake Strength: $_brakeStrength%', style: const TextStyle(color: TruckColors.slate300, fontSize: 12)),
+                  Slider(
+                    value: _brakeStrength.toDouble(),
+                    min: 20,
+                    max: 100,
+                    divisions: 16,
+                    activeColor: Colors.white,
+                    onChanged: (v) {
+                      setState(() => _brakeStrength = v.round());
+                      setDlg(() {});
+                    },
+                    onChangeEnd: (_) => _saveCockpitSettings(),
+                  ),
+                  SwitchListTile(
+                    dense: true,
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('Straighten In-Game Tires on Release', style: TextStyle(color: Colors.white, fontSize: 13)),
+                    subtitle: const Text(
+                      'Immediately center PC steering axis when letting go of the wheel',
+                      style: TextStyle(color: TruckColors.slate400, fontSize: 10.5),
+                    ),
+                    value: _snapCenterOnRelease,
+                    activeThumbColor: Colors.white,
+                    onChanged: (v) {
+                      setState(() => _snapCenterOnRelease = v);
+                      setDlg(() {});
+                      _saveCockpitSettings();
+                    },
+                  ),
+                  const Padding(
+                    padding: EdgeInsets.only(bottom: 6),
+                    child: Text(
+                      'ETS2 Note: Set PC game Controller Subtype to "Wheel" and Steering Axis to Joy X so in-game tires return 1:1 to center.',
+                      style: TextStyle(color: TruckColors.slate400, fontSize: 10),
+                    ),
+                  ),
+                  SwitchListTile(
+                    dense: true,
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('Tilt Steering (Gravity Sensor)', style: TextStyle(color: Colors.white, fontSize: 13)),
+                    value: _gyroEnabled,
+                    activeThumbColor: Colors.white,
+                    onChanged: (_) async {
+                      await _toggleTiltSteering();
+                      setDlg(() {});
+                    },
+                  ),
+                  Text('Tilt range: ±$_tiltRange° phone rotation', style: const TextStyle(color: TruckColors.slate300, fontSize: 12)),
+                  Slider(
+                    value: _tiltRange.toDouble(),
+                    min: 30,
+                    max: 180,
+                    divisions: 30,
+                    activeColor: Colors.white,
+                    onChanged: (v) {
+                      setState(() => _tiltRange = v.round());
+                      setDlg(() {});
+                    },
+                    onChangeEnd: (_) => _saveCockpitSettings(),
+                  ),
+                  SwitchListTile(
+                    dense: true,
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('Haptic Feedback', style: TextStyle(color: Colors.white, fontSize: 13)),
+                    value: _hapticsEnabled,
+                    activeThumbColor: Colors.white,
+                    onChanged: (v) {
+                      setState(() => _hapticsEnabled = v);
+                      setDlg(() {});
+                      _saveCockpitSettings();
+                    },
+                  ),
+                  SwitchListTile(
+                    dense: true,
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('Cockpit Sound Effects', style: TextStyle(color: Colors.white, fontSize: 13)),
+                    value: _soundEnabled,
+                    activeThumbColor: Colors.white,
+                    onChanged: (v) {
+                      setState(() => _soundEnabled = v);
+                      _sound.setConfig(enabled: v);
+                      setDlg(() {});
+                      _saveCockpitSettings();
+                    },
+                  ),
+                ],
+              ),
             ),
           ),
-          alignment: Alignment.center,
-          child: isActive
-              ? Container(
-                  width: 6,
-                  height: 6,
-                  decoration: const BoxDecoration(
-                    color: Colors.white,
-                    shape: BoxShape.circle,
-                  ),
-                )
-              : null,
+          actions: [
+            TextButton(
+              onPressed: () {
+                setState(() {
+                  _wheelMaxAngle = 900;
+                  _autoCenterSpring = 75;
+                  _deadzone = 2;
+                  _nonLinearity = 1.2;
+                  _brakeStrength = 100;
+                  _tiltRange = 90;
+                  _hapticsEnabled = true;
+                  _soundEnabled = true;
+                  _snapCenterOnRelease = true;
+                  _paddleMode = XboxGearPaddleMode.rbLb;
+                  _driveOutputMode = XboxDriveOutputMode.xboxOnly;
+                });
+                setDlg(() {});
+                _saveCockpitSettings();
+              },
+              child: const Text('Reset Defaults', style: TextStyle(color: TruckColors.slate400)),
+            ),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: Colors.white,
+                foregroundColor: Colors.black,
+              ),
+              onPressed: () => Navigator.of(ctx).pop(),
+              child: const Text('Done', style: TextStyle(fontWeight: FontWeight.w800)),
+            ),
+          ],
         ),
       ),
     );
@@ -1243,9 +1798,9 @@ class _CarRacingScreenState extends State<CarRacingScreen> with SingleTickerProv
         },
         child: Container(
           decoration: BoxDecoration(
-            border: Border.all(color: const Color(0xFF38BDF8), width: 1.5),
+            border: Border.all(color: Colors.white, width: 1.5),
             borderRadius: BorderRadius.circular(10),
-            color: const Color(0xFF38BDF8).withAlpha(20),
+            color: Colors.white.withValues(alpha: 0.08),
           ),
           child: Stack(
             clipBehavior: Clip.none,
@@ -1258,7 +1813,7 @@ class _CarRacingScreenState extends State<CarRacingScreen> with SingleTickerProv
                   width: 16,
                   height: 16,
                   decoration: const BoxDecoration(
-                    color: Color(0xFF38BDF8),
+                    color: Colors.white,
                     shape: BoxShape.circle,
                   ),
                   child: const Icon(Icons.drag_indicator, color: Colors.black, size: 10),
@@ -1294,29 +1849,33 @@ class _CarRacingScreenState extends State<CarRacingScreen> with SingleTickerProv
               letterSpacing: 0.6,
             ),
           ),
-          Text(
-            _gasPressed
-                ? 'THROTTLE: ${(_gasIntensity * 100).toInt()}%'
-                : _brakePressed
-                    ? 'BRAKE: ${(_brakeIntensity * 100).toInt()}%'
-                    : _steerLeftPressed
-                        ? 'STEER LEFT: ${(_steerLeftIntensity * 100).toInt()}%'
-                        : _steerRightPressed
-                            ? 'STEER RIGHT: ${(_steerRightIntensity * 100).toInt()}%'
-                            : 'STANDBY',
-            style: TextStyle(
-              color: _gasPressed
-                  ? const Color(0xFF10B981)
-                  : _brakePressed
-                      ? const Color(0xFFEF4444)
-                      : (_steerLeftPressed || _steerRightPressed)
-                          ? const Color(0xFF38BDF8)
-                          : const Color(0xFF71717A),
-              fontSize: 10,
-              fontWeight: FontWeight.w800,
-              letterSpacing: 0.6,
+          const SizedBox(width: 8),
+          Expanded(
+            child: Center(
+              child: Text(
+                _gasPressed
+                    ? 'THROTTLE: ${(_gasIntensity * 100).toInt()}%'
+                    : _brakePressed
+                        ? 'BRAKE: ${(_brakeIntensity * 100).toInt()}%'
+                        : _steerLeftPressed
+                            ? 'STEER LEFT: ${(_steerLeftIntensity * 100).toInt()}%'
+                            : _steerRightPressed
+                                ? 'STEER RIGHT: ${(_steerRightIntensity * 100).toInt()}%'
+                                : 'LOCK: ${formatWheelTurns(_wheelMaxAngle)}T ($_wheelMaxAngle°)',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: (_gasPressed || _brakePressed || _steerLeftPressed || _steerRightPressed)
+                      ? Colors.white
+                      : NeuColors.textSecondary,
+                  fontSize: 10,
+                  fontWeight: FontWeight.w800,
+                  letterSpacing: 0.5,
+                ),
+              ),
             ),
           ),
+          const SizedBox(width: 8),
           Text(
             '${_conn.latencyMs}ms',
             style: const TextStyle(
@@ -1417,14 +1976,17 @@ class _CarRacingScreenState extends State<CarRacingScreen> with SingleTickerProv
     _sendCarState();
   }
 
-  // Interactive Wheel Disc
+  // Interactive Wheel Disc (Synced with Customizable Wheel Rotation Lock & Tilt)
   Widget _buildInteractiveWheelDisc() {
     const double size = 126.0;
+    final double halfLock = _wheelMaxAngle / 2.0;
 
     return Listener(
       behavior: HitTestBehavior.opaque,
       onPointerDown: (e) {
+        if (_gyroEnabled) return;
         _springAnimCtrl.stop();
+        _isWheelSpringing = false;
         _isSteeringTouched = true;
         final center = Offset(size / 2, size / 2);
         final touch = e.localPosition - center;
@@ -1432,7 +1994,7 @@ class _CarRacingScreenState extends State<CarRacingScreen> with SingleTickerProv
         HapticFeedback.selectionClick();
       },
       onPointerMove: (e) {
-        if (!_isSteeringTouched) return;
+        if (!_isSteeringTouched || _gyroEnabled) return;
         final center = Offset(size / 2, size / 2);
         final touch = e.localPosition - center;
         final currentTouchAngle = atan2(touch.dy, touch.dx);
@@ -1443,18 +2005,13 @@ class _CarRacingScreenState extends State<CarRacingScreen> with SingleTickerProv
 
         final degDelta = delta * (180.0 / pi);
         setState(() {
-          _steeringAngleDeg = (_steeringAngleDeg + degDelta).clamp(-_maxSteerDeg, _maxSteerDeg);
+          _steeringAngleDeg = (_steeringAngleDeg + degDelta).clamp(-halfLock, halfLock);
           _lastTouchAngle = currentTouchAngle;
         });
         _sendCarState();
       },
-      onPointerUp: (_) {
-        _isSteeringTouched = false;
-        _springAnim = Tween<double>(begin: _steeringAngleDeg, end: 0.0).animate(
-          CurvedAnimation(parent: _springAnimCtrl, curve: Curves.easeOutCubic),
-        );
-        _springAnimCtrl.forward(from: 0.0);
-      },
+      onPointerUp: (_) => _releaseWheelDisc(),
+      onPointerCancel: (_) => _releaseWheelDisc(),
       child: SizedBox(
         width: size,
         height: size,
@@ -1466,6 +2023,20 @@ class _CarRacingScreenState extends State<CarRacingScreen> with SingleTickerProv
         ),
       ),
     );
+  }
+
+  void _releaseWheelDisc() {
+    if (_gyroEnabled) return;
+    _isSteeringTouched = false;
+    if (_autoCenterSpring <= 0) return;
+    _isWheelSpringing = true;
+    if (_snapCenterOnRelease) {
+      _sendCarState(overrideZeroWheel: true);
+    }
+    _springAnim = Tween<double>(begin: _steeringAngleDeg, end: 0.0).animate(
+      CurvedAnimation(parent: _springAnimCtrl, curve: Curves.easeOutCubic),
+    );
+    _springAnimCtrl.forward(from: 0.0);
   }
 
   // Dedicated Left & Right Arrow Buttons with Progressive Sensitivity
@@ -1610,7 +2181,6 @@ class _CarRacingScreenState extends State<CarRacingScreen> with SingleTickerProv
             left: 6,
             right: 6,
             child: Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
                 InkWell(
                   onTap: () {
@@ -1632,7 +2202,7 @@ class _CarRacingScreenState extends State<CarRacingScreen> with SingleTickerProv
                         Icon(
                           _touchpadIsMouse ? Icons.mouse : Icons.threed_rotation,
                           size: 10,
-                          color: const Color(0xFF38BDF8),
+                          color: Colors.white,
                         ),
                         const SizedBox(width: 4),
                         Text(
@@ -1647,12 +2217,17 @@ class _CarRacingScreenState extends State<CarRacingScreen> with SingleTickerProv
                     ),
                   ),
                 ),
-                const Text(
-                  'RUB TO ROTATE',
-                  style: TextStyle(
-                    color: Color(0xFF52525B),
-                    fontSize: 7.5,
-                    fontWeight: FontWeight.bold,
+                const SizedBox(width: 4),
+                const Expanded(
+                  child: Text(
+                    'RUB TO ROTATE',
+                    textAlign: TextAlign.right,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: Color(0xFF52525B),
+                      fontSize: 7.5,
+                      fontWeight: FontWeight.bold,
+                    ),
                   ),
                 ),
               ],
@@ -1664,7 +2239,7 @@ class _CarRacingScreenState extends State<CarRacingScreen> with SingleTickerProv
   }
 
   // ---------------------------------------------------------------------------
-  // Quick Actions "Q" Trigger Button
+  // Quick Actions "Q" Trigger Button (Monochrome Dark Neumorphic)
   // ---------------------------------------------------------------------------
   Widget _buildQuickMenuTrigger() {
     return InkWell(
@@ -1674,14 +2249,17 @@ class _CarRacingScreenState extends State<CarRacingScreen> with SingleTickerProv
         width: 50,
         height: 50,
         decoration: BoxDecoration(
-          color: const Color(0xFF141416),
+          gradient: const LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: [Color(0xFF1A1A22), Color(0xFF0A0A0E)],
+          ),
           shape: BoxShape.circle,
-          border: Border.all(color: const Color(0xFF38BDF8), width: 2.0),
+          border: Border.all(color: Colors.white.withValues(alpha: 0.45), width: 1.6),
           boxShadow: [
             BoxShadow(
-              color: const Color(0xFF38BDF8).withAlpha(60),
+              color: Colors.white.withValues(alpha: 0.08),
               blurRadius: 8,
-              spreadRadius: 1,
             ),
           ],
         ),
@@ -1701,7 +2279,7 @@ class _CarRacingScreenState extends State<CarRacingScreen> with SingleTickerProv
             Text(
               'MENU',
               style: TextStyle(
-                color: Color(0xFF38BDF8),
+                color: NeuColors.textSecondary,
                 fontWeight: FontWeight.bold,
                 fontSize: 6.5,
               ),
@@ -2312,23 +2890,12 @@ class _CarRacingScreenState extends State<CarRacingScreen> with SingleTickerProv
         ),
         const SizedBox(width: 18),
 
-        // 2. Gyroscope / Tilt Steering Toggle
+        // 2. Gyroscope / Real Gravity Tilt Steering Toggle
         _buildRoundButton(
           size: 46,
           icon: Icons.screen_rotation,
           isPressed: _gyroEnabled,
-          onDown: () {
-            HapticFeedback.mediumImpact();
-            setState(() => _gyroEnabled = !_gyroEnabled);
-            ScaffoldMessenger.of(context).hideCurrentSnackBar();
-            ScaffoldMessenger.of(context).showSnackBar(
-              SnackBar(
-                content: Text(_gyroEnabled ? 'Tilt Steering Enabled (Turn phone to steer)' : 'Touch Steering Enabled'),
-                duration: const Duration(milliseconds: 900),
-                backgroundColor: const Color(0xFF1E1E24),
-              ),
-            );
-          },
+          onDown: _toggleTiltSteering,
           onUp: () {},
         ),
         const SizedBox(width: 18),

@@ -146,10 +146,27 @@ KEY_NAME_MAP = {
     "media_next": VK_MEDIA_NEXT_TRACK,
     "media_prev": VK_MEDIA_PREV_TRACK,
     "media_stop": VK_MEDIA_STOP,
+    ";": 0xBA,
+    "'": 0xDE,
+    "[": 0xDB,
+    "]": 0xDD,
+    "-": 0xBD,
+    "=": 0xBB,
+    ",": 0xBC,
+    ".": 0xBE,
+    "/": 0xBF,
+    "\\": 0xDC,
+    "+": 0x6B,
+    "num_add": 0x6B,
+    "num_sub": 0x6D,
 }
 
 for i in range(1, 13):
     KEY_NAME_MAP[f"f{i}"] = VK_F1 + (i - 1)
+
+for d in range(10):
+    KEY_NAME_MAP[f"num{d}"] = 0x60 + d
+    KEY_NAME_MAP[f"num {d}"] = 0x60 + d
 
 
 def attach_interactive_desktop():
@@ -226,7 +243,7 @@ class InputHandler:
         user32.keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, 0)
 
     def key_event(self, key_name: str, action="press"):
-        """Sends key press/down/up via keybd_event."""
+        """Sends key press/down/up via keybd_event with DirectInput hardware scan codes."""
         key_name = key_name.lower().strip()
         vk = KEY_NAME_MAP.get(key_name)
         if vk is None:
@@ -235,16 +252,17 @@ class InputHandler:
             else:
                 return
 
+        scan = user32.MapVirtualKeyW(vk, 0) & 0xFF
         flags = KEYEVENTF_EXTENDEDKEY if vk in EXTENDED_KEYS else 0
 
         if action == "down":
-            user32.keybd_event(vk, 0, flags, 0)
+            user32.keybd_event(vk, scan, flags, 0)
         elif action == "up":
-            user32.keybd_event(vk, 0, flags | KEYEVENTF_KEYUP, 0)
+            user32.keybd_event(vk, scan, flags | KEYEVENTF_KEYUP, 0)
         elif action == "press":
-            user32.keybd_event(vk, 0, flags, 0)
+            user32.keybd_event(vk, scan, flags, 0)
             time.sleep(0.015)
-            user32.keybd_event(vk, 0, flags | KEYEVENTF_KEYUP, 0)
+            user32.keybd_event(vk, scan, flags | KEYEVENTF_KEYUP, 0)
 
     def send_text(self, text: str):
         """Sends arbitrary Unicode characters directly (handles any symbols, emojis, or words)."""
@@ -289,16 +307,18 @@ class InputHandler:
 
         # Press keys down in sequence
         for vk in vks:
+            scan = user32.MapVirtualKeyW(vk, 0) & 0xFF
             flags = KEYEVENTF_EXTENDEDKEY if vk in EXTENDED_KEYS else 0
-            user32.keybd_event(vk, 0, flags, 0)
+            user32.keybd_event(vk, scan, flags, 0)
             time.sleep(0.01)
 
         time.sleep(0.03)
 
         # Release keys in reverse sequence
         for vk in reversed(vks):
+            scan = user32.MapVirtualKeyW(vk, 0) & 0xFF
             flags = KEYEVENTF_EXTENDEDKEY if vk in EXTENDED_KEYS else 0
-            user32.keybd_event(vk, 0, flags | KEYEVENTF_KEYUP, 0)
+            user32.keybd_event(vk, scan, flags | KEYEVENTF_KEYUP, 0)
             time.sleep(0.01)
 
     def trigger_media(self, action: str):

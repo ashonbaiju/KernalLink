@@ -32,16 +32,20 @@ class _SteeringWheelState extends State<SteeringWheel> with SingleTickerProvider
       vsync: this,
       duration: const Duration(milliseconds: 220),
     );
-    _springAnimation = Tween<double>(begin: 0, end: 0).animate(
-      CurvedAnimation(parent: _springController, curve: Curves.easeOutBack),
-    )..addListener(() {
-        if (!_isDragging) {
-          setState(() {
-            _currentAngleDeg = _springAnimation.value;
-          });
-          _notifyAngle();
-        }
-      });
+    _springAnimation = const AlwaysStoppedAnimation<double>(0.0);
+    _springController.addListener(() {
+      if (!_isDragging) {
+        setState(() {
+          _currentAngleDeg = _springAnimation.value;
+        });
+      }
+    });
+    _springController.addStatusListener((status) {
+      if (status == AnimationStatus.completed && !_isDragging) {
+        setState(() => _currentAngleDeg = 0.0);
+        widget.onAngleChanged(0.0);
+      }
+    });
   }
 
   @override
@@ -87,7 +91,8 @@ class _SteeringWheelState extends State<SteeringWheel> with SingleTickerProvider
 
   void _onPointerUp(PointerUpEvent e) {
     _isDragging = false;
-    // Animate smoothly back to center (0 degrees)
+    // Straighten game tires immediately on release while wheel animates visually back to 0.
+    widget.onAngleChanged(0.0);
     _springAnimation = Tween<double>(begin: _currentAngleDeg, end: 0.0).animate(
       CurvedAnimation(parent: _springController, curve: Curves.easeOutCubic),
     );
