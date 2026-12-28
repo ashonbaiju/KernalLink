@@ -1481,95 +1481,148 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
   }
 
   void _showClipboardHistorySheet() {
+    final quickPasteCtrl = TextEditingController();
     showModalBottomSheet<void>(
       context: context,
       backgroundColor: Colors.transparent,
       isScrollControlled: true,
       builder: (ctx) {
-        return AnimatedBuilder(
-          animation: Listenable.merge([_clip, _conn]),
-          builder: (context, _) {
-            final items = _clip.history;
-            final isConn = _conn.isConnected;
-            return Container(
-              constraints: BoxConstraints(
-                maxHeight: MediaQuery.of(context).size.height * 0.72,
-              ),
-              padding: const EdgeInsets.fromLTRB(16, 12, 16, 20),
-              decoration: const BoxDecoration(
-                color: Color(0xFF0A0A0D),
-                borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
-                border: Border(top: BorderSide(color: Color(0x26FFFFFF))),
-              ),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Center(
-                    child: Container(
-                      width: 38,
-                      height: 4,
-                      decoration: BoxDecoration(
-                        color: Colors.white.withValues(alpha: 0.25),
-                        borderRadius: BorderRadius.circular(4),
+        return Padding(
+          padding: EdgeInsets.only(bottom: MediaQuery.of(ctx).viewInsets.bottom),
+          child: AnimatedBuilder(
+            animation: Listenable.merge([_clip, _conn]),
+            builder: (context, _) {
+              final items = _clip.history;
+              final isConn = _conn.isConnected;
+              return Container(
+                constraints: BoxConstraints(
+                  maxHeight: MediaQuery.of(context).size.height * 0.78,
+                ),
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 20),
+                decoration: const BoxDecoration(
+                  color: Color(0xFF0A0A0D),
+                  borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+                  border: Border(top: BorderSide(color: Color(0x26FFFFFF))),
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Center(
+                      child: Container(
+                        width: 38,
+                        height: 4,
+                        decoration: BoxDecoration(
+                          color: Colors.white.withValues(alpha: 0.25),
+                          borderRadius: BorderRadius.circular(4),
+                        ),
                       ),
                     ),
-                  ),
-                  const SizedBox(height: 12),
-                  Row(
-                    children: [
-                      const Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              'Shared Clipboard History',
-                              style: TextStyle(
-                                color: Colors.white,
-                                fontSize: 16,
-                                fontWeight: FontWeight.w700,
+                    const SizedBox(height: 12),
+                    Row(
+                      children: [
+                        const Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                'Shared Clipboard History',
+                                style: TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 16,
+                                  fontWeight: FontWeight.w700,
+                                ),
                               ),
-                            ),
-                            Text(
-                              'Tap any item to copy to Phone & PC',
-                              style: TextStyle(color: NeuColors.textSecondary, fontSize: 11),
-                            ),
-                          ],
-                        ),
-                      ),
-                      NeuButton(
-                        borderRadius: 10,
-                        height: 32,
-                        padding: const EdgeInsets.symmetric(horizontal: 10),
-                        onTap: items.isEmpty
-                            ? null
-                            : () {
-                                _conn.clearClipboardHistory();
-                              },
-                        child: Text(
-                          'Clear',
-                          style: TextStyle(
-                            color: items.isEmpty ? NeuColors.textMuted : Colors.white,
-                            fontSize: 11,
-                            fontWeight: FontWeight.w700,
+                              Text(
+                                'Tap any item to copy to Phone & PC',
+                                style: TextStyle(color: NeuColors.textSecondary, fontSize: 11),
+                              ),
+                            ],
                           ),
                         ),
-                      ),
-                      const SizedBox(width: 8),
-                      NeuButton(
-                        borderRadius: 10,
-                        height: 32,
-                        padding: const EdgeInsets.symmetric(horizontal: 10),
-                        onTap: !isConn ? null : () => _conn.requestClipboardHistory(),
-                        child: Icon(
-                          Icons.refresh_rounded,
-                          color: isConn ? Colors.white : NeuColors.textMuted,
-                          size: 16,
+                        NeuButton(
+                          borderRadius: 10,
+                          height: 32,
+                          padding: const EdgeInsets.symmetric(horizontal: 10),
+                          onTap: items.isEmpty
+                              ? null
+                              : () {
+                                  _conn.clearClipboardHistory();
+                                },
+                          child: Text(
+                            'Clear',
+                            style: TextStyle(
+                              color: items.isEmpty ? NeuColors.textMuted : Colors.white,
+                              fontSize: 11,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
                         ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 12),
+                        const SizedBox(width: 8),
+                        NeuButton(
+                          borderRadius: 10,
+                          height: 32,
+                          padding: const EdgeInsets.symmetric(horizontal: 10),
+                          onTap: !isConn ? null : () => _conn.requestClipboardHistory(),
+                          child: Icon(
+                            Icons.refresh_rounded,
+                            color: isConn ? Colors.white : NeuColors.textMuted,
+                            size: 16,
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 10),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: NeuWell(
+                            borderRadius: 12,
+                            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
+                            child: TextField(
+                              controller: quickPasteCtrl,
+                              style: const TextStyle(color: Colors.white, fontSize: 12.5),
+                              decoration: const InputDecoration(
+                                isDense: true,
+                                border: InputBorder.none,
+                                hintText: 'Paste from phone keyboard to PC clipboard...',
+                                hintStyle: TextStyle(color: NeuColors.textMuted, fontSize: 11.5),
+                              ),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        NeuButton(
+                          borderRadius: 12,
+                          height: 38,
+                          padding: const EdgeInsets.symmetric(horizontal: 12),
+                          highlighted: isConn,
+                          onTap: !isConn
+                              ? null
+                              : () async {
+                                  final txt = quickPasteCtrl.text;
+                                  if (txt.isEmpty) {
+                                    await _clip.checkAndSyncLocalToPc(force: true);
+                                  } else {
+                                    await _clip.pushTextToPc(txt);
+                                    quickPasteCtrl.clear();
+                                  }
+                                  if (mounted) {
+                                    _showToast('Copied to Windows PC clipboard');
+                                  }
+                                },
+                          child: Text(
+                            'Send',
+                            style: TextStyle(
+                              color: isConn ? Colors.white : NeuColors.textMuted,
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 12),
                   if (items.isEmpty)
                     NeuWell(
                       borderRadius: 16,
@@ -1646,9 +1699,10 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
               ),
             );
           },
+        ),
         );
       },
-    );
+    ).whenComplete(quickPasteCtrl.dispose);
   }
 
   Widget _buildModeGridTile({

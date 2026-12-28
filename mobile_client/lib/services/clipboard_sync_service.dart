@@ -73,7 +73,8 @@ class ClipboardSyncService extends ChangeNotifier {
     if (raw['type']?.toString() != 'clipboard_changed') return;
     final text = raw['text']?.toString() ?? '';
     if (text.isEmpty) return;
-    _processLocalCopiedText(text);
+    final force = raw['force'] == true;
+    _processLocalCopiedText(text, force: force);
   }
 
   void recordLocalHistory(String rawText, {String source = 'phone', int? ts}) {
@@ -245,7 +246,7 @@ class ClipboardSyncService extends ChangeNotifier {
       text = await debugClipboardReader!();
     } else {
       try {
-        text = await _methodChannel.invokeMethod<String>('checkNow');
+        text = await _methodChannel.invokeMethod<String>('checkNow', {'force': force});
       } on MissingPluginException {
         text = await readLocalClipboard();
       } catch (_) {

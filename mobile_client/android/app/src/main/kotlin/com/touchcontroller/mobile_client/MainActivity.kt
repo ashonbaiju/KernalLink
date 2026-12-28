@@ -305,6 +305,11 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        clipboardBridge?.onActivityResumed()
+    }
+
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         clipboardBridge?.onWindowFocusChanged(hasFocus)
