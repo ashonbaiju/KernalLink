@@ -1,6 +1,7 @@
 package com.touchcontroller.mobile_client
 
 import android.content.Context
+import android.content.Intent
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioFormat
@@ -30,10 +31,14 @@ class MainActivity : FlutterActivity() {
     private var currentVolume = 1.0f
     private var focusRequest: AudioFocusRequest? = null
     private var truckBridge: TruckHardwareBridge? = null
+    private var fileBridge: FileTransferBridge? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         truckBridge = TruckHardwareBridge(this).also {
+            it.register(flutterEngine.dartExecutor.binaryMessenger)
+        }
+        fileBridge = FileTransferBridge(this).also {
             it.register(flutterEngine.dartExecutor.binaryMessenger)
         }
 
@@ -296,7 +301,16 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (fileBridge?.onActivityResult(requestCode, resultCode, data) == true) {
+            return
+        }
+        super.onActivityResult(requestCode, resultCode, data)
+    }
+
     override fun onDestroy() {
+        fileBridge?.release()
+        fileBridge = null
         truckBridge?.release()
         truckBridge = null
         stopAudioStream()

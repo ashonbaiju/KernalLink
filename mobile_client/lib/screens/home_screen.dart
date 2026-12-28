@@ -7,6 +7,7 @@ import '../widgets/neumorphic.dart';
 import 'audio_controller_screen.dart';
 import 'car_racing_screen.dart';
 import 'dual_monitor_screen.dart';
+import 'file_transfer_screen.dart';
 import 'game_console_screen.dart';
 import 'media_screen.dart';
 import 'trackpad_screen.dart';
@@ -35,6 +36,7 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
 
   // Hold-to-sleep interaction state
   Timer? _sleepHoldTimer;
+  Timer? _autoReconnectTimer;
   double _sleepHoldProgress = 0.0;
   bool _isHoldingSleep = false;
 
@@ -77,11 +79,21 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
     _pageController = PageController(initialPage: _activeNavIndex);
 
     _conn.sendDiscoveryProbe();
+    _autoReconnectTimer = Timer.periodic(const Duration(seconds: 4), (_) {
+      if (!mounted) return;
+      if (!_conn.isConnected &&
+          _conn.state == ConnectionStateEnum.disconnected &&
+          _conn.autoConnect &&
+          !_conn.userPausedAutoConnect) {
+        _conn.ensureConnected();
+      }
+    });
   }
 
   @override
   void dispose() {
     _sleepHoldTimer?.cancel();
+    _autoReconnectTimer?.cancel();
     _audio.removeListener(_onServiceUpdated);
     _conn.removeListener(_onServiceUpdated);
     _manualIpCtrl.dispose();
@@ -119,7 +131,6 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
 
     if (_conn.isConnected) {
       _conn.requestPcTelemetry();
-      _audio.requestPcAudioStatus();
       _showToast('Refreshed connection to ${_conn.pcHostname}');
       return;
     }
@@ -381,7 +392,9 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
         ? '${_conn.address}  •  ${isUsb ? "USB Cable" : "Wi-Fi"}'
         : (isConnecting
             ? 'Linking to ${_conn.address}...'
-            : '${_conn.address}  •  Tap to connect');
+            : (_conn.autoConnect
+                ? 'Searching for running PC  •  ${_conn.address}'
+                : '${_conn.address}  •  Tap to connect'));
     final String pingValue = isConn
         ? (isUsb ? '<1 ms' : '${_conn.latencyMs} ms')
         : '-- ms';
@@ -1080,7 +1093,7 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
                         Row(
                           children: const [
                             Text(
-                              '7 Modes',
+                              '8 Modes',
                               style: TextStyle(
                                 color: NeuColors.textSecondary,
                                 fontSize: 11.5,
@@ -1187,6 +1200,47 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
                               SizedBox(height: 2),
                               Text(
                                 'Truck Cockpit, 12-Speed Shifter, Pedals & CB Radio',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  color: NeuColors.textSecondary,
+                                  fontSize: 10,
+                                  fontWeight: FontWeight.w500,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        Icon(Icons.chevron_right_rounded, color: NeuColors.textSecondary, size: 18),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  NeuButton(
+                    borderRadius: 16,
+                    height: 62,
+                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                    onTap: () => _openScreen(const FileTransferScreen()),
+                    child: Row(
+                      children: const [
+                        Icon(Icons.folder_shared_rounded, color: Colors.white, size: 22),
+                        SizedBox(width: 12),
+                        Expanded(
+                          child: Column(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                'File Share',
+                                style: TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                              SizedBox(height: 2),
+                              Text(
+                                'Two-Way Shared Folder · Documents & Heavy Files',
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: TextStyle(
@@ -1634,7 +1688,7 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
                         ),
                         SizedBox(height: 2),
                         Text(
-                          'Silently connect in background while opening Menu',
+                          'Connect automatically to running PC every time app opens',
                           style: TextStyle(color: NeuColors.textSecondary, fontSize: 11),
                         ),
                       ],
@@ -1674,7 +1728,11 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
                   ),
                   const SizedBox(height: 4),
                   Text(
-                    _conn.isConnected ? _audio.activePcDevice : 'Connect to switch PC audio device',
+                    !_conn.isConnected
+                        ? 'Connect to PC to configure outputs'
+                        : (_audio.isAudioModeEnabled || _conn.pcAudioModeEnabled)
+                            ? _audio.activePcDevice
+                            : 'Off — Turn on Audio Mode to manage outputs',
                     style: const TextStyle(color: NeuColors.textSecondary, fontSize: 11.5),
                   ),
                   const SizedBox(height: 12),
@@ -1683,11 +1741,15 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
                       Expanded(
                         child: NeuButton(
                           borderRadius: 14,
-                          highlighted: isVirt,
+                          highlighted: isVirt && (_audio.isAudioModeEnabled || _conn.pcAudioModeEnabled),
                           padding: const EdgeInsets.symmetric(vertical: 11),
                           onTap: () {
                             if (!_conn.isConnected) {
                               _showToast('Connect to PC first');
+                              return;
+                            }
+                            if (!_audio.isAudioModeEnabled && !_conn.pcAudioModeEnabled) {
+                              _showToast('Turn on Audio Sharing in Audio Controller first');
                               return;
                             }
                             _audio.switchPcAudioDevice('virtual');
@@ -1704,11 +1766,15 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
                       Expanded(
                         child: NeuButton(
                           borderRadius: 14,
-                          highlighted: !isVirt && _conn.isConnected,
+                          highlighted: !isVirt && _conn.isConnected && (_audio.isAudioModeEnabled || _conn.pcAudioModeEnabled),
                           padding: const EdgeInsets.symmetric(vertical: 11),
                           onTap: () {
                             if (!_conn.isConnected) {
                               _showToast('Connect to PC first');
+                              return;
+                            }
+                            if (!_audio.isAudioModeEnabled && !_conn.pcAudioModeEnabled) {
+                              _showToast('Turn on Audio Sharing in Audio Controller first');
                               return;
                             }
                             _audio.switchPcAudioDevice('speakers');

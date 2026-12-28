@@ -17,6 +17,11 @@ class ConnectionService extends ChangeNotifier {
   WebSocketChannel? _channel;
   StreamSubscription? _subscription;
   Timer? _pingTimer;
+  Timer? _connectTimeoutTimer;
+  Completer<void>? _connectAbortCompleter;
+  bool _abortAutoReconnectLoop = false;
+  int _connectAttemptId = 0;
+  int _manualConnectEpoch = 0;
 
   ConnectionStateEnum _state = ConnectionStateEnum.disconnected;
   ConnectionStateEnum get state => _state;
@@ -41,6 +46,10 @@ class ConnectionService extends ChangeNotifier {
   double sensitivity = 1.0;
   double deadzone = 0.08;
   bool autoConnect = true;
+  bool _userPausedAutoConnect = false;
+  bool get userPausedAutoConnect => _userPausedAutoConnect;
+  bool _isAutoConnecting = false;
+  DateTime _lastAutoAttempt = DateTime.fromMillisecondsSinceEpoch(0);
 
   // --- LIVE PC TELEMETRY ---
   String? _pcHostname;
@@ -72,6 +81,8 @@ class ConnectionService extends ChangeNotifier {
 
   // --- UDP AUTO-DISCOVERY ---
   RawDatagramSocket? _discoverySocket;
+  bool _isStartingDiscovery = false;
+  Future<void>? _initFuture;
   String? _discoveredHost;
   int _discoveredPort = 8889;
   String? _discoveredHostname;
@@ -86,7 +97,12 @@ class ConnectionService extends ChangeNotifier {
       _lastDiscoveredTime != null &&
       DateTime.now().difference(_lastDiscoveredTime!).inSeconds < 15;
 
-  Future<void> init() async {
+  Future<void> init() {
+    return _initFuture ??= _initImpl();
+  }
+
+  Future<void> _initImpl() async {
+    _userPausedAutoConnect = false;
     try {
       final prefs = await SharedPreferences.getInstance();
       _host = prefs.getString('saved_host') ?? '127.0.0.1';
@@ -110,39 +126,64 @@ class ConnectionService extends ChangeNotifier {
       notifyListeners();
     } catch (_) {}
 
-    startDiscovery();
+    await startDiscovery();
   }
 
-  void startDiscovery() async {
-    if (_discoverySocket != null) return;
+  Future<void> startDiscovery() async {
+    if (_discoverySocket != null || _isStartingDiscovery) return;
+    _isStartingDiscovery = true;
     try {
-      _discoverySocket = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 8890, reuseAddress: true, reusePort: true);
-      _discoverySocket?.broadcastEnabled = true;
-      _discoverySocket?.listen((RawSocketEvent event) {
-        if (event == RawSocketEvent.read) {
-          final dg = _discoverySocket?.receive();
-          if (dg != null) {
-            _onDiscoveryPacket(dg);
-          }
-        }
-      });
-      sendDiscoveryProbe();
-    } catch (_) {
-      // Fallback: bind to any ephemeral port for receiving broadcasts
+      RawDatagramSocket sock;
+      final bool useReusePort = !kIsWeb && (Platform.isMacOS || Platform.isIOS);
       try {
-        _discoverySocket = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
-        _discoverySocket?.broadcastEnabled = true;
-        _discoverySocket?.listen((RawSocketEvent event) {
+        sock = await RawDatagramSocket.bind(
+          InternetAddress.anyIPv4,
+          8890,
+          reuseAddress: true,
+          reusePort: useReusePort,
+        );
+      } catch (_) {
+        sock = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
+      }
+
+      if (_discoverySocket != null) {
+        sock.close();
+        return;
+      }
+
+      sock.broadcastEnabled = true;
+      sock.writeEventsEnabled = false;
+      _discoverySocket = sock;
+      sock.listen(
+        (RawSocketEvent event) {
           if (event == RawSocketEvent.read) {
-            final dg = _discoverySocket?.receive();
-            if (dg != null) {
+            for (int i = 0; i < 32; i++) {
+              final dg = sock.receive();
+              if (dg == null) break;
               _onDiscoveryPacket(dg);
             }
           }
-        });
-        sendDiscoveryProbe();
-      } catch (_) {}
+        },
+        onError: (_) {
+          if (_discoverySocket == sock) _discoverySocket = null;
+          try {
+            sock.close();
+          } catch (_) {}
+        },
+        onDone: () {
+          if (_discoverySocket == sock) _discoverySocket = null;
+        },
+      );
+      sendDiscoveryProbe();
+    } catch (_) {
+    } finally {
+      _isStartingDiscovery = false;
     }
+  }
+
+  void stopDiscovery() {
+    _discoverySocket?.close();
+    _discoverySocket = null;
   }
 
   void _onDiscoveryPacket(Datagram dg) {
@@ -154,14 +195,15 @@ class ConnectionService extends ChangeNotifier {
         final int p = json['port'] ?? 8889;
         final ips = json['ips'];
 
+        final String senderIp = dg.address.address;
         String? ipToUse;
-        if (ips is List && ips.isNotEmpty) {
+        if (senderIp.isNotEmpty && !senderIp.startsWith('127.') && senderIp != '0.0.0.0') {
+          ipToUse = senderIp;
+        } else if (ips is List && ips.isNotEmpty) {
           ipToUse = ips.first.toString();
-        } else {
-          ipToUse = dg.address.address;
         }
 
-        if (ipToUse.isNotEmpty && !ipToUse.startsWith('127.')) {
+        if (ipToUse != null && ipToUse.isNotEmpty && !ipToUse.startsWith('127.')) {
           final changed = _discoveredHost != ipToUse || _discoveredHostname != hName;
           _discoveredHost = ipToUse;
           _discoveredHostname = hName;
@@ -178,16 +220,122 @@ class ConnectionService extends ChangeNotifier {
           if (changed) {
             notifyListeners();
           }
+
+          if (autoConnect &&
+              !_userPausedAutoConnect &&
+              !_isAutoConnecting &&
+              _state == ConnectionStateEnum.disconnected &&
+              DateTime.now().difference(_lastAutoAttempt).inMilliseconds >= 2200) {
+            _lastAutoAttempt = DateTime.now();
+            unawaited(connect(addr, timeout: const Duration(seconds: 3), clearPause: false));
+          }
         }
       }
     } catch (_) {}
   }
 
+  Future<void> ensureConnected() async {
+    startDiscovery();
+    sendDiscoveryProbe();
+    if (!autoConnect || _userPausedAutoConnect || _isAutoConnecting) return;
+    if (_state != ConnectionStateEnum.disconnected) {
+      if (isConnected) requestPcTelemetry();
+      return;
+    }
+
+    _isAutoConnecting = true;
+    _abortAutoReconnectLoop = false;
+    final int loopEpoch = _manualConnectEpoch;
+    try {
+      // Give live UDP beacon a brief window to reply with exact LAN IP before falling back to saved hosts
+      if (!hasDiscoveredServer) {
+        await Future.delayed(const Duration(milliseconds: 350));
+      }
+      if (loopEpoch != _manualConnectEpoch ||
+          _abortAutoReconnectLoop ||
+          _state != ConnectionStateEnum.disconnected ||
+          _userPausedAutoConnect ||
+          !autoConnect) {
+        return;
+      }
+
+      final candidates = <String>[];
+      void addCandidate(String? addr) {
+        if (addr == null) return;
+        final trimmed = addr.trim();
+        if (trimmed.isNotEmpty && !candidates.contains(trimmed)) {
+          candidates.add(trimmed);
+        }
+      }
+
+      if (hasDiscoveredServer) {
+        addCandidate(discoveredAddress);
+      }
+      addCandidate(address);
+      for (final h in _recentHosts) {
+        if (!h.startsWith('127.0.0.1')) {
+          addCandidate(h);
+        }
+      }
+      addCandidate('127.0.0.1:8889');
+
+      for (final target in candidates) {
+        if (loopEpoch != _manualConnectEpoch ||
+            _abortAutoReconnectLoop ||
+            _state != ConnectionStateEnum.disconnected ||
+            _userPausedAutoConnect ||
+            !autoConnect) {
+          break;
+        }
+        await connect(target, timeout: const Duration(milliseconds: 2200), clearPause: false);
+        if (isConnected || _abortAutoReconnectLoop || loopEpoch != _manualConnectEpoch) break;
+      }
+    } finally {
+      _isAutoConnecting = false;
+    }
+  }
+
+  void onAppResumed() {
+    _userPausedAutoConnect = false;
+    if (isConnected) {
+      requestPcTelemetry();
+      return;
+    }
+    ensureConnected();
+  }
+
   void sendDiscoveryProbe() {
     try {
       final data = utf8.encode(jsonEncode({'service': 'find_kernallink', 'time': DateTime.now().millisecondsSinceEpoch}));
-      _discoverySocket?.send(data, InternetAddress('255.255.255.255'), 8890);
-      _discoverySocket?.send(data, InternetAddress('192.168.1.255'), 8890);
+      for (final addr in const [
+        '255.255.255.255',
+        '192.168.1.255',
+        '192.168.0.255',
+        '192.168.43.255',
+        '192.168.42.255',
+      ]) {
+        try {
+          _discoverySocket?.send(data, InternetAddress(addr), 8890);
+        } catch (_) {}
+      }
+      unawaited(_probeActiveSubnets(data));
+    } catch (_) {}
+  }
+
+  Future<void> _probeActiveSubnets(List<int> data) async {
+    try {
+      final ifaces = await NetworkInterface.list(type: InternetAddressType.IPv4);
+      for (final iface in ifaces) {
+        for (final addr in iface.addresses) {
+          final parts = addr.address.split('.');
+          if (parts.length == 4 && parts[0] != '127') {
+            final bcast = '${parts[0]}.${parts[1]}.${parts[2]}.255';
+            try {
+              _discoverySocket?.send(data, InternetAddress(bcast), 8890);
+            } catch (_) {}
+          }
+        }
+      }
     } catch (_) {}
   }
 
@@ -202,7 +350,7 @@ class ConnectionService extends ChangeNotifier {
             '• Wi-Fi Mode: Do not use 127.0.0.1. Tap your discovered PC or enter your PC\'s Wi-Fi IP address shown in the PC server window!';
       } else {
         return 'Connection refused at $targetHost:$targetPort.\n\n'
-            'The PC server is not running or not listening on port $targetPort. Double-click start_server.bat on your PC.';
+            'The PC server is not running or not listening on port $targetPort. Run start_server.bat once on your PC (it stays active across restarts until stop_server.bat is run).';
       }
     }
 
@@ -231,8 +379,18 @@ class ConnectionService extends ChangeNotifier {
     } catch (_) {}
   }
 
-  Future<void> connect(String targetAddress) async {
-    disconnect();
+  Future<void> connect(
+    String targetAddress, {
+    Duration timeout = const Duration(seconds: 6),
+    bool clearPause = true,
+  }) async {
+    final int attemptId = ++_connectAttemptId;
+    if (clearPause) {
+      _manualConnectEpoch++;
+      _abortAutoReconnectLoop = true;
+      _userPausedAutoConnect = false;
+    }
+    _disconnectInternal();
 
     String cleanAddress = targetAddress.trim().replaceAll('http://', '').replaceAll('ws://', '');
     if (cleanAddress.contains(':')) {
@@ -255,18 +413,45 @@ class ConnectionService extends ChangeNotifier {
     notifyListeners();
 
     final wsUri = Uri.parse('ws://$_host:$_port');
+    WebSocketChannel? channel;
     try {
-      _channel = WebSocketChannel.connect(wsUri);
-      await _channel!.ready.timeout(const Duration(seconds: 8));
+      channel = WebSocketChannel.connect(wsUri);
+      _channel = channel;
+      final abortCompleter = Completer<void>();
+      _connectAbortCompleter = abortCompleter;
+      final readyFuture = channel.ready;
+      readyFuture.ignore();
 
-      _subscription = _channel!.stream.listen(
+      _connectTimeoutTimer?.cancel();
+      _connectTimeoutTimer = Timer(timeout, () {
+        if (!abortCompleter.isCompleted) {
+          abortCompleter.completeError(TimeoutException('Connection timed out', timeout));
+        }
+      });
+
+      await Future.any([readyFuture, abortCompleter.future]);
+      _connectTimeoutTimer?.cancel();
+      _connectTimeoutTimer = null;
+      if (_connectAbortCompleter == abortCompleter) {
+        _connectAbortCompleter = null;
+      }
+      if (attemptId != _connectAttemptId || _channel != channel || abortCompleter.isCompleted) {
+        try {
+          channel.sink.close(status.normalClosure);
+        } catch (_) {}
+        return;
+      }
+
+      _subscription = channel.stream.listen(
         _onMessage,
         onError: (err) {
+          if (attemptId != _connectAttemptId || _channel != channel) return;
           _lastError = _formatFriendlyError(err, _host, _port);
-          disconnect();
+          _disconnectInternal(onlyIfChannel: channel);
         },
         onDone: () {
-          disconnect();
+          if (attemptId != _connectAttemptId || _channel != channel) return;
+          _disconnectInternal(onlyIfChannel: channel);
         },
       );
 
@@ -276,8 +461,14 @@ class ConnectionService extends ChangeNotifier {
 
       _startPingLoop();
     } catch (e) {
+      if (attemptId != _connectAttemptId || (channel != null && _channel != channel)) {
+        try {
+          channel?.sink.close(status.normalClosure);
+        } catch (_) {}
+        return;
+      }
       _lastError = _formatFriendlyError(e, _host, _port);
-      disconnect();
+      _disconnectInternal(onlyIfChannel: channel);
     }
   }
 
@@ -291,12 +482,71 @@ class ConnectionService extends ChangeNotifier {
   final ValueNotifier<Map<String, dynamic>> vddStatusNotifier = ValueNotifier<Map<String, dynamic>>({});
   final ValueNotifier<Map<String, dynamic>> streamConfigNotifier = ValueNotifier<Map<String, dynamic>>({});
   final ValueNotifier<Map<String, dynamic>> audioStatusNotifier = ValueNotifier<Map<String, dynamic>>({});
+  final ValueNotifier<Map<String, dynamic>> featureStateNotifier = ValueNotifier<Map<String, dynamic>>({});
+  final ValueNotifier<Map<String, dynamic>> driverStatusNotifier = ValueNotifier<Map<String, dynamic>>({});
+  final ValueNotifier<List<Map<String, dynamic>>> fileListNotifier = ValueNotifier<List<Map<String, dynamic>>>([]);
+  final ValueNotifier<String> sharedDirNotifier = ValueNotifier<String>('');
+
+  bool _isMonitorModeEnabled = false;
+  bool get isMonitorModeEnabled => _isMonitorModeEnabled;
+  bool _pcScreenModeEnabled = false;
+  bool get pcScreenModeEnabled => _pcScreenModeEnabled;
+  bool _pcAudioModeEnabled = false;
+  bool get pcAudioModeEnabled => _pcAudioModeEnabled;
+  bool _isFileModeEnabled = false;
+  bool get isFileModeEnabled => _isFileModeEnabled;
+  bool _pcFileModeEnabled = false;
+  bool get pcFileModeEnabled => _pcFileModeEnabled;
+  Map<String, dynamic> get driverStatus => driverStatusNotifier.value;
 
   bool _isScreenStreaming = false;
   bool get isScreenStreaming => _isScreenStreaming;
 
-  void disconnect() {
-    stopScreenStream();
+  void Function(Map<String, dynamic>)? debugPacketInterceptor;
+
+  @visibleForTesting
+  void debugSetConnectionState(ConnectionStateEnum nextState) {
+    _state = nextState;
+    notifyListeners();
+  }
+
+  @visibleForTesting
+  void debugInjectMessage(dynamic raw) {
+    _onMessage(raw is Map ? jsonEncode(raw) : raw);
+  }
+
+  void disconnect({bool userInitiated = false}) {
+    _connectAttemptId++;
+    _abortAutoReconnectLoop = true;
+    if (userInitiated) {
+      _manualConnectEpoch++;
+      _userPausedAutoConnect = true;
+    }
+    _disconnectInternal();
+  }
+
+  void _disconnectInternal({WebSocketChannel? onlyIfChannel}) {
+    if (onlyIfChannel != null && _channel != onlyIfChannel) {
+      return;
+    }
+    _connectTimeoutTimer?.cancel();
+    _connectTimeoutTimer = null;
+    if (_connectAbortCompleter != null && !_connectAbortCompleter!.isCompleted) {
+      _connectAbortCompleter!.complete();
+    }
+    _connectAbortCompleter = null;
+    if (_state == ConnectionStateEnum.connected && (_isScreenStreaming || _isMonitorModeEnabled)) {
+      setMonitorModeEnabled(false, sendToPc: true);
+    }
+    if (_state == ConnectionStateEnum.connected && (_isFileModeEnabled || _pcFileModeEnabled)) {
+      setFileModeEnabled(false, sendToPc: true);
+    }
+    _isMonitorModeEnabled = false;
+    _isScreenStreaming = false;
+    _pcScreenModeEnabled = false;
+    _pcAudioModeEnabled = false;
+    _isFileModeEnabled = false;
+    _pcFileModeEnabled = false;
     _pingTimer?.cancel();
     _pingTimer = null;
     _subscription?.cancel();
@@ -366,6 +616,40 @@ class ConnectionService extends ChangeNotifier {
         } else if (type == 'audio_status') {
           audioStatusNotifier.value = Map<String, dynamic>.from(data);
           notifyListeners();
+        } else if (type == 'feature_state') {
+          featureStateNotifier.value = Map<String, dynamic>.from(data);
+          _pcScreenModeEnabled = data['screen_on'] == true;
+          _pcAudioModeEnabled = data['audio_on'] == true;
+          _pcFileModeEnabled = data['file_on'] == true;
+          if (data['shared_dir'] is String) {
+            sharedDirNotifier.value = data['shared_dir'] as String;
+          }
+          if (!_pcScreenModeEnabled) {
+            _isMonitorModeEnabled = false;
+            _isScreenStreaming = false;
+            screenFrameNotifier.value = null;
+          } else {
+            _isMonitorModeEnabled = true;
+          }
+          notifyListeners();
+        } else if (type == 'file_list') {
+          if (data['shared_dir'] is String) {
+            sharedDirNotifier.value = data['shared_dir'] as String;
+          }
+          if (data['running'] is bool) {
+            _pcFileModeEnabled = data['running'] as bool;
+          }
+          if (data['files'] is List) {
+            fileListNotifier.value = List<Map<String, dynamic>>.from(
+              (data['files'] as List)
+                  .whereType<Map>()
+                  .map((f) => Map<String, dynamic>.from(f)),
+            );
+          }
+          notifyListeners();
+        } else if (type == 'driver_status') {
+          driverStatusNotifier.value = Map<String, dynamic>.from(data);
+          notifyListeners();
         } else if (type == 'handshake_ack') {
           if (_isPcSleeping) {
             _isPcSleeping = false;
@@ -421,6 +705,10 @@ class ConnectionService extends ChangeNotifier {
           notifyListeners();
         } else if (type == 'screen_stop_ack' || type == 'screen_disabled') {
           _isScreenStreaming = false;
+          if (data['reason'] == 'monitor_mode_disabled' || data['reason'] == 'screen_stop_all') {
+            _isMonitorModeEnabled = false;
+            _pcScreenModeEnabled = false;
+          }
           screenFrameNotifier.value = null;
           notifyListeners();
         }
@@ -441,6 +729,7 @@ class ConnectionService extends ChangeNotifier {
   }
 
   void sendPacket(Map<String, dynamic> packet) {
+    debugPacketInterceptor?.call(packet);
     if (_state == ConnectionStateEnum.connected && _channel != null) {
       try {
         _channel!.sink.add(jsonEncode(packet));
@@ -535,7 +824,30 @@ class ConnectionService extends ChangeNotifier {
     });
   }
 
-  // --- SCREEN STREAMING & SPACEDESK METHODS ---
+  // --- SCREEN STREAMING & SPACEDESK METHODS (STRICT ON-DEMAND GATED) ---
+
+  void setMonitorModeEnabled(bool enabled, {bool sendToPc = true}) {
+    if (!enabled) {
+      final wasActive = _isMonitorModeEnabled || _isScreenStreaming;
+      _isMonitorModeEnabled = false;
+      if (_isScreenStreaming) {
+        _isScreenStreaming = false;
+        sendPacket({'type': 'screen_stop'});
+      }
+      if (wasActive && sendToPc) {
+        sendPacket({'type': 'monitor_mode_control', 'action': 'stop'});
+      }
+      screenFrameNotifier.value = null;
+      notifyListeners();
+      return;
+    }
+
+    _isMonitorModeEnabled = true;
+    if (sendToPc) {
+      sendPacket({'type': 'monitor_mode_control', 'action': 'start'});
+    }
+    notifyListeners();
+  }
 
   void startScreenStream({
     int monitor = 0,
@@ -543,6 +855,7 @@ class ConnectionService extends ChangeNotifier {
     int fps = 60,
     double scale = 1.0,
   }) {
+    _isMonitorModeEnabled = true;
     _loggedFirstFrame = false;
     _isScreenStreaming = true;
     debugPrint('[DualMonitor] Requesting screen stream (monitor=$monitor, ${fps}fps, Q$quality, scale=$scale)...');
@@ -567,6 +880,7 @@ class ConnectionService extends ChangeNotifier {
   }
 
   void requestMonitors() {
+    if (!_isMonitorModeEnabled) return;
     sendPacket({'type': 'get_monitors'});
   }
 
@@ -578,6 +892,7 @@ class ConnectionService extends ChangeNotifier {
     int deltaY = 0,
     String button = 'left',
   }) {
+    if (!_isMonitorModeEnabled) return;
     sendPacket({
       'type': 'screen_touch',
       'action': action,
@@ -590,6 +905,7 @@ class ConnectionService extends ChangeNotifier {
   }
 
   void setWindowsDisplayMode(String mode) {
+    if (!_isMonitorModeEnabled && mode != 'internal') return;
     sendPacket({
       'type': 'display_switch',
       'mode': mode, // extend, clone, internal
@@ -597,6 +913,7 @@ class ConnectionService extends ChangeNotifier {
   }
 
   void controlSpacedesk(String action) {
+    if (!_isMonitorModeEnabled) return;
     sendPacket({
       'type': 'spacedesk_action',
       'action': action, // start, stop, launch_console
@@ -604,9 +921,50 @@ class ConnectionService extends ChangeNotifier {
   }
 
   void controlVirtualDisplay(String action) {
+    if (!_isMonitorModeEnabled) return;
     sendPacket({
       'type': 'vdd_action',
       'action': action, // install, uninstall, enable, disable
+    });
+  }
+
+  // --- TWO-WAY SHARED FOLDER & HEAVY FILE TRANSFER (STRICT ON-DEMAND) ---
+
+  void setFileModeEnabled(bool enabled, {bool sendToPc = true}) {
+    _isFileModeEnabled = enabled;
+    if (sendToPc) {
+      sendPacket({
+        'type': 'file_mode_control',
+        'action': enabled ? 'start' : 'stop',
+      });
+    }
+    notifyListeners();
+  }
+
+  void requestSharedFiles() {
+    _isFileModeEnabled = true;
+    sendPacket({'type': 'get_shared_files'});
+    notifyListeners();
+  }
+
+  void refreshSharedFiles() {
+    _isFileModeEnabled = true;
+    sendPacket({'type': 'file_mode_control', 'action': 'refresh'});
+  }
+
+  void openPcSharedFolder() {
+    sendPacket({'type': 'file_mode_control', 'action': 'open_folder'});
+  }
+
+  void setPcSharedDir(String path) {
+    if (path.trim().isEmpty) return;
+    sendPacket({'type': 'file_mode_control', 'action': 'set_dir', 'path': path.trim()});
+  }
+
+  void requestDriverSetup({List<String>? targets}) {
+    sendPacket({
+      'type': 'request_driver_setup',
+      'targets': ?targets,
     });
   }
 

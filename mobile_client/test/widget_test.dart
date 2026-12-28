@@ -1,8 +1,15 @@
+import 'dart:convert';
+import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:mobile_client/main.dart';
+import 'package:mobile_client/screens/audio_controller_screen.dart';
 import 'package:mobile_client/screens/car_racing_screen.dart';
+import 'package:mobile_client/screens/dual_monitor_screen.dart';
+import 'package:mobile_client/screens/file_transfer_screen.dart';
 import 'package:mobile_client/screens/home_screen.dart';
 import 'package:mobile_client/screens/truck_controller_screen.dart';
+import 'package:mobile_client/services/audio_service.dart';
 import 'package:mobile_client/services/connection_service.dart';
 import 'package:mobile_client/widgets/truck_cockpit_widgets.dart';
 
@@ -25,7 +32,7 @@ void main() {
     expect(find.text('Sleep'), findsOneWidget);
     expect(find.text('Power'), findsOneWidget);
     expect(find.text('Controller Modes'), findsOneWidget);
-    expect(find.text('7 Modes'), findsOneWidget);
+    expect(find.text('8 Modes'), findsOneWidget);
     expect(find.text('Audio\nController'), findsOneWidget);
     expect(find.text('External\nMonitor'), findsOneWidget);
     expect(find.text('Console\nGamepad'), findsOneWidget);
@@ -33,6 +40,7 @@ void main() {
     expect(find.text('Trackpad &\nKeyboard'), findsOneWidget);
     expect(find.text('Media\nRemote'), findsOneWidget);
     expect(find.text('ETS2 TruckPad'), findsOneWidget);
+    expect(find.text('File Share'), findsOneWidget);
     expect(find.text('Menu'), findsOneWidget);
     expect(find.text('Connect'), findsOneWidget);
     expect(find.byIcon(Icons.settings_rounded), findsWidgets);
@@ -226,5 +234,230 @@ void main() {
     expect(find.text('4T · 0%'), findsOneWidget); // Immediate 0% game tire center output on release
     await tester.pump(const Duration(milliseconds: 450));
     expect(find.text('0°'), findsWidgets); // Visual wheel returned cleanly to 0 deg
+  });
+
+  testWidgets('Strict on-demand gating emits zero audio/monitor packets when dormant', (WidgetTester tester) async {
+    final conn = ConnectionService();
+    final audio = AudioRelayService();
+    final List<Map<String, dynamic>> sent = [];
+    conn.debugPacketInterceptor = (p) => sent.add(Map<String, dynamic>.from(p));
+    addTearDown(() {
+      conn.debugPacketInterceptor = null;
+      conn.debugSetConnectionState(ConnectionStateEnum.disconnected);
+    });
+
+    // Connecting on HomeScreen must NOT send get_audio_status, get_monitors, or screen_start
+    conn.debugSetConnectionState(ConnectionStateEnum.connected);
+    await tester.pumpWidget(const MaterialApp(home: HomeScreen()));
+    await tester.pump(const Duration(milliseconds: 300));
+
+    final forbiddenTypes = {'get_audio_status', 'switch_audio_device', 'audio_relay_control', 'get_monitors', 'screen_start'};
+    expect(sent.where((p) => forbiddenTypes.contains(p['type'])), isEmpty);
+
+    // Opening DualMonitorScreen in standby also emits zero monitor/stream packets
+    sent.clear();
+    tester.view.physicalSize = const Size(1280, 720);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    await tester.pumpWidget(const MaterialApp(home: DualMonitorScreen()));
+    await tester.pump(const Duration(milliseconds: 250));
+
+    expect(find.text('Mode: OFF'), findsOneWidget);
+    expect(sent.where((p) => forbiddenTypes.contains(p['type'])), isEmpty);
+
+    // Explicit toggle Mode: OFF -> Mode: ON activates Monitor Mode cleanly
+    await tester.tap(find.text('Mode: OFF'));
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(find.text('Mode: ON'), findsOneWidget);
+    expect(sent.any((p) => p['type'] == 'monitor_mode_control' && p['action'] == 'start'), isTrue);
+    expect(sent.any((p) => p['type'] == 'get_monitors'), isTrue);
+
+    // Toggling back OFF sends stop and resets state
+    sent.clear();
+    await tester.tap(find.text('Mode: ON'));
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(find.text('Mode: OFF'), findsOneWidget);
+    expect(sent.any((p) => p['type'] == 'monitor_mode_control' && p['action'] == 'stop'), isTrue);
+    expect(audio.isAudioModeEnabled, isFalse);
+  });
+
+  testWidgets('AudioControllerScreen stays dormant until started and renders reboot/driver banners cleanly', (WidgetTester tester) async {
+    final conn = ConnectionService();
+    final List<Map<String, dynamic>> sent = [];
+    conn.debugPacketInterceptor = (p) => sent.add(Map<String, dynamic>.from(p));
+    conn.debugSetConnectionState(ConnectionStateEnum.connected);
+    addTearDown(() {
+      conn.debugPacketInterceptor = null;
+      conn.debugSetConnectionState(ConnectionStateEnum.disconnected);
+    });
+
+    await tester.pumpWidget(const MaterialApp(home: AudioControllerScreen()));
+    await tester.pump(const Duration(milliseconds: 200));
+
+    // Zero audio packets transmitted on open
+    expect(sent.where((p) => p['type'] == 'get_audio_status' || p['type'] == 'audio_relay_control'), isEmpty);
+    expect(find.text('Audio Relay Standby (OFF)'), findsOneWidget);
+
+    // Simulate PC missing driver + pending reboot notice
+    conn.debugInjectMessage({
+      'type': 'driver_status',
+      'vdd_installed': false,
+      'virtual_audio_installed': false,
+      'vigembus_installed': false,
+      'reboot_pending': true,
+      'missing': ['vdd', 'virtual_audio', 'vigembus'],
+      'notice': 'Restart PC to finish driver activation',
+    });
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(find.text('PC Restart Required'), findsOneWidget);
+
+    // Simulate two-way activation from PC (audio_on = true) -> updates mobile UI -> OFF resets back
+    conn.debugInjectMessage({
+      'type': 'feature_state',
+      'screen_on': false,
+      'audio_on': true,
+    });
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(find.text('PC Audio Mode Armed (Ready)'), findsOneWidget);
+
+    conn.debugInjectMessage({
+      'type': 'feature_state',
+      'screen_on': false,
+      'audio_on': false,
+    });
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(find.text('Audio Relay Standby (OFF)'), findsOneWidget);
+  });
+
+  testWidgets('onAppResumed clears manual disconnect pause while keeping media streams dormant', (WidgetTester tester) async {
+    final conn = ConnectionService();
+    final List<Map<String, dynamic>> sent = [];
+    conn.debugPacketInterceptor = (p) => sent.add(Map<String, dynamic>.from(p));
+    addTearDown(() {
+      conn.debugPacketInterceptor = null;
+      conn.debugSetConnectionState(ConnectionStateEnum.disconnected);
+    });
+
+    conn.disconnect(userInitiated: true);
+    expect(conn.userPausedAutoConnect, isTrue);
+
+    conn.debugSetConnectionState(ConnectionStateEnum.connected);
+    conn.onAppResumed();
+    expect(conn.userPausedAutoConnect, isFalse);
+
+    await tester.pumpWidget(const MaterialApp(home: HomeScreen()));
+    await tester.pump(const Duration(milliseconds: 250));
+
+    expect(find.text('KERNALLINK'), findsOneWidget);
+    expect(sent.where((p) => p['type'] == 'get_audio_status' || p['type'] == 'get_monitors'), isEmpty);
+  });
+
+  testWidgets('KernalLinkApp renders HomeScreen immediately without blocking on discovery or init', (WidgetTester tester) async {
+    final conn = ConnectionService();
+    addTearDown(() {
+      conn.disconnect(userInitiated: true);
+      conn.stopDiscovery();
+    });
+
+    await Future.wait([
+      conn.startDiscovery(),
+      conn.startDiscovery(),
+    ]);
+
+    await tester.pumpWidget(const KernalLinkApp());
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(find.text('KERNALLINK'), findsOneWidget);
+    expect(find.text('Controller Modes'), findsOneWidget);
+
+    conn.disconnect(userInitiated: true);
+    conn.stopDiscovery();
+    await tester.pump(const Duration(milliseconds: 50));
+  });
+
+  test('Manual WebSocket connect overrides background auto-connect and stays stably connected', () async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    final sockets = <WebSocket>[];
+    server.transform(WebSocketTransformer()).listen((ws) {
+      sockets.add(ws);
+      ws.add(jsonEncode({'type': 'handshake_ack', 'server': 'KernalLink', 'status': 'ready'}));
+      ws.add(jsonEncode({'type': 'feature_state', 'screen_on': false, 'audio_on': false}));
+    });
+
+    final conn = ConnectionService();
+    addTearDown(() async {
+      conn.disconnect(userInitiated: true);
+      conn.stopDiscovery();
+      for (final s in sockets) {
+        await s.close();
+      }
+      await server.close(force: true);
+    });
+
+    // Simulate background ensureConnected starting while user triggers explicit connect to live server
+    final autoFuture = conn.ensureConnected();
+    await Future.delayed(const Duration(milliseconds: 30));
+    await conn.connect('127.0.0.1:${server.port}');
+    await autoFuture;
+    await Future.delayed(const Duration(milliseconds: 120));
+
+    expect(conn.isConnected, isTrue);
+    expect(conn.host, '127.0.0.1');
+    expect(conn.port, server.port);
+    expect(conn.pcScreenModeEnabled, isFalse);
+    expect(conn.pcAudioModeEnabled, isFalse);
+  });
+
+  testWidgets('FileTransferScreen renders shared PC files and enforces on-demand start/stop', (WidgetTester tester) async {
+    final conn = ConnectionService();
+    final sent = <Map<String, dynamic>>[];
+    conn.debugSetConnectionState(ConnectionStateEnum.connected);
+    conn.debugPacketInterceptor = (pkt) => sent.add(pkt);
+
+    addTearDown(() {
+      conn.debugPacketInterceptor = null;
+      conn.debugSetConnectionState(ConnectionStateEnum.disconnected);
+      conn.fileListNotifier.value = const [];
+      conn.sharedDirNotifier.value = '';
+    });
+
+    await tester.pumpWidget(const MaterialApp(home: FileTransferScreen()));
+    await tester.pump();
+
+    expect(sent.any((p) => p['type'] == 'get_shared_files'), isTrue);
+
+    conn.debugInjectMessage({
+      'type': 'file_list',
+      'running': true,
+      'port': 8892,
+      'shared_dir': r'C:\Users\Test\Documents\KernalLink Shared',
+      'files': [
+        {
+          'name': 'LargeArchive.zip',
+          'size': 2147483648, // 2 GB heavy file
+          'modified_ms': 1700000000000,
+        },
+        {
+          'name': 'ProjectNotes.pdf',
+          'size': 524288,
+          'modified_ms': 1700000100000,
+        },
+      ],
+    });
+    await tester.pump();
+
+    expect(find.text('File Share'), findsOneWidget);
+    expect(find.text('LargeArchive.zip'), findsOneWidget);
+    expect(find.text('ProjectNotes.pdf'), findsOneWidget);
+    expect(find.text('2 Files'), findsOneWidget);
+    expect(find.textContaining('2.00 GB'), findsOneWidget);
+    expect(find.text('Upload Documents / Heavy Files to PC'), findsOneWidget);
+
+    // Pop/unmount screen -> automatically turns off File Mode on PC
+    await tester.pumpWidget(const SizedBox.shrink());
+    expect(
+      sent.any((p) => p['type'] == 'file_mode_control' && p['action'] == 'stop'),
+      isTrue,
+    );
   });
 }

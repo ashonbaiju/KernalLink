@@ -1,15 +1,11 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'services/connection_service.dart';
 import 'screens/home_screen.dart';
 
-void main() async {
+void main() {
   WidgetsFlutterBinding.ensureInitialized();
-  await ConnectionService().init();
-  // Silently attempt background auto-connect while loading directly into the Menu hub
-  if (ConnectionService().autoConnect) {
-    ConnectionService().connect(ConnectionService().address);
-  }
 
   // Allow portrait and landscape by default on Home Screen
   SystemChrome.setPreferredOrientations([
@@ -18,11 +14,45 @@ void main() async {
     DeviceOrientation.landscapeRight,
   ]);
 
+  // Render first frame immediately so Android splash screen dismisses without delay
   runApp(const KernalLinkApp());
 }
 
-class KernalLinkApp extends StatelessWidget {
+class KernalLinkApp extends StatefulWidget {
   const KernalLinkApp({super.key});
+
+  @override
+  State<KernalLinkApp> createState() => _KernalLinkAppState();
+}
+
+class _KernalLinkAppState extends State<KernalLinkApp> with WidgetsBindingObserver {
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    unawaited(_bootstrapConnection());
+  }
+
+  Future<void> _bootstrapConnection() async {
+    final conn = ConnectionService();
+    await conn.init();
+    if (conn.autoConnect) {
+      unawaited(conn.ensureConnected());
+    }
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      ConnectionService().onAppResumed();
+    }
+  }
 
   @override
   Widget build(BuildContext context) {

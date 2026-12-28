@@ -13,6 +13,7 @@ class AudioRelayService extends ChangeNotifier {
   static const MethodChannel _channel = MethodChannel('com.touchcontroller.mobile_client/audio');
 
   bool _wasConnected = false;
+  bool _isAudioModeEnabled = false;
   bool _isStreaming = false;
   bool _socketConnected = false;
   int _bytesReceived = 0;
@@ -20,7 +21,7 @@ class AudioRelayService extends ChangeNotifier {
   double _volume = 1.0;
   bool _isMuted = false;
 
-  String _activePcDevice = 'Detecting...';
+  String _activePcDevice = 'Standby (Off)';
   bool _isVirtualSpeakerDefault = false;
   bool _virtualAvailable = true;
   bool _pcRelayRunning = false;
@@ -31,6 +32,7 @@ class AudioRelayService extends ChangeNotifier {
   Timer? _stateTimer;
   Timer? _switchTimeoutTimer;
 
+  bool get isAudioModeEnabled => _isAudioModeEnabled;
   bool get isStreaming => _isStreaming;
   bool get socketConnected => _socketConnected;
   int get bytesReceived => _bytesReceived;
@@ -52,11 +54,23 @@ class AudioRelayService extends ChangeNotifier {
       if (!nowConn && _wasConnected) {
         _wasConnected = false;
         _isSwitching = false;
-        stopStream();
+        stopStream(sendControlStop: false);
       } else if (nowConn && !_wasConnected) {
         _wasConnected = true;
-        // Strictly On-Demand: Query PC audio status on connect, but do NOT auto-start streaming
-        requestPcAudioStatus();
+        // Strictly On-Demand: ZERO audio status/control packets on connect.
+      }
+    });
+
+    conn.featureStateNotifier.addListener(() {
+      final fs = conn.featureStateNotifier.value;
+      if (fs.isEmpty) return;
+      final bool pcAudioOn = fs['audio_on'] == true;
+      if (!pcAudioOn && (_isStreaming || _isAudioModeEnabled)) {
+        stopStream(sendControlStop: false);
+      } else if (pcAudioOn && !_isAudioModeEnabled) {
+        _isAudioModeEnabled = true;
+        _pcRelayRunning = true;
+        notifyListeners();
       }
     });
 
@@ -105,7 +119,8 @@ class AudioRelayService extends ChangeNotifier {
       }
     }
 
-    // Also wake PC Audio Relay engine in case it was stopped from PC panel
+    _isAudioModeEnabled = true;
+    // Wake PC Audio Relay engine cleanly on explicit user activation
     if (conn.isConnected) {
       conn.send({'type': 'audio_relay_control', 'action': 'start'});
     }
@@ -119,6 +134,7 @@ class AudioRelayService extends ChangeNotifier {
       _isStreaming = success ?? false;
       if (_isStreaming) {
         _startStateMonitor();
+        requestPcAudioStatus();
       }
       notifyListeners();
       return _isStreaming;
@@ -132,15 +148,26 @@ class AudioRelayService extends ChangeNotifier {
     }
   }
 
-  Future<void> stopStream() async {
+  Future<void> stopStream({bool sendControlStop = true}) async {
     _stateTimer?.cancel();
-    try {
-      await _channel.invokeMethod('stopAudio');
-    } catch (e) {
-      debugPrint('[AudioRelay] Error stopping audio: $e');
-    }
+    final conn = ConnectionService();
+    final bool wasStreaming = _isStreaming || _socketConnected;
+    final bool wasEnabled = _isAudioModeEnabled || wasStreaming || _pcRelayRunning;
+    _isAudioModeEnabled = false;
     _isStreaming = false;
     _socketConnected = false;
+    _pcRelayRunning = false;
+    _activePcDevice = 'Standby (Off)';
+    if (wasStreaming) {
+      try {
+        await _channel.invokeMethod('stopAudio');
+      } catch (e) {
+        debugPrint('[AudioRelay] Error stopping audio: $e');
+      }
+    }
+    if (sendControlStop && wasEnabled && conn.isConnected) {
+      conn.send({'type': 'audio_relay_control', 'action': 'stop'});
+    }
     notifyListeners();
   }
 
@@ -170,6 +197,7 @@ class AudioRelayService extends ChangeNotifier {
 
   void requestPcAudioStatus() {
     final conn = ConnectionService();
+    if (!_isAudioModeEnabled && !conn.pcAudioModeEnabled) return;
     if (conn.isConnected) {
       conn.send({'type': 'get_audio_status'});
     }
@@ -178,6 +206,7 @@ class AudioRelayService extends ChangeNotifier {
   void switchPcAudioDevice(String target) {
     // target: 'virtual', 'speakers', or exact device name from pcDevices
     final conn = ConnectionService();
+    if (!_isAudioModeEnabled && !conn.pcAudioModeEnabled) return;
     if (!conn.isConnected) return;
 
     _isSwitching = true;
@@ -200,6 +229,7 @@ class AudioRelayService extends ChangeNotifier {
 
   void triggerPcChime() {
     final conn = ConnectionService();
+    if (!_isAudioModeEnabled && !conn.pcAudioModeEnabled) return;
     if (conn.isConnected) {
       conn.send({'type': 'audio_relay_control', 'action': 'test_chime'});
     }

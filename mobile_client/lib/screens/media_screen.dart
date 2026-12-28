@@ -222,7 +222,18 @@ class MediaScreen extends StatelessWidget {
                               child: NeuButton(
                                 borderRadius: 14,
                                 padding: const EdgeInsets.symmetric(vertical: 11, horizontal: 10),
-                                onTap: () => audio.switchPcAudioDevice(isVirtual ? 'speakers' : 'virtual'),
+                                onTap: () {
+                                  if (!audio.isAudioModeEnabled) {
+                                    ScaffoldMessenger.of(context).showSnackBar(
+                                      const SnackBar(
+                                        content: Text('Tap Stream first to enable Audio Sharing.'),
+                                        backgroundColor: Color(0xFF141418),
+                                      ),
+                                    );
+                                    return;
+                                  }
+                                  audio.switchPcAudioDevice(isVirtual ? 'speakers' : 'virtual');
+                                },
                                 child: Center(
                                   child: Text(
                                     audio.isSwitching

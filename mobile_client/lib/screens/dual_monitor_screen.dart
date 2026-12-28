@@ -41,6 +41,8 @@ class _DualMonitorScreenState extends State<DualMonitorScreen> {
     _conn.addListener(_onConnChanged);
     _conn.monitorsNotifier.addListener(_onMonitorsChanged);
     _conn.vddStatusNotifier.addListener(_onVddChanged);
+    _conn.driverStatusNotifier.addListener(_onVddChanged);
+    _conn.featureStateNotifier.addListener(_onVddChanged);
     _conn.screenFrameNotifier.addListener(_onFrameReceived);
     _conn.streamConfigNotifier.addListener(_onStreamConfigChanged);
 
@@ -53,8 +55,8 @@ class _DualMonitorScreenState extends State<DualMonitorScreen> {
     // Immersive full-screen (hide status/nav bars)
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
 
-    // Strictly On-Demand: Query PC monitors & VDD status, but do NOT auto-start streaming
-    if (_conn.isConnected) {
+    // Strictly On-Demand: ZERO monitor packets on launch unless Monitor Mode is already armed by PC/user
+    if (_conn.isConnected && _conn.isMonitorModeEnabled) {
       _conn.requestMonitors();
     }
   }
@@ -103,7 +105,7 @@ class _DualMonitorScreenState extends State<DualMonitorScreen> {
   }
 
   void _onConnChanged() {
-    if (_conn.isConnected) {
+    if (_conn.isConnected && _conn.isMonitorModeEnabled) {
       _conn.requestMonitors();
     }
     if (mounted) setState(() {});
@@ -116,21 +118,17 @@ class _DualMonitorScreenState extends State<DualMonitorScreen> {
   void _onMonitorsChanged() {
     final monitors = _conn.monitorsNotifier.value;
     if (monitors.length > 1) {
-      // Auto-select extended screen (non-primary) if on primary
       final extMon = monitors.firstWhere((m) => m['primary'] == false, orElse: () => monitors[0]);
       final extIdx = extMon['index'] ?? 0;
       if (_selectedMonitorIndex == 0 && extIdx != 0) {
         setState(() {
           _selectedMonitorIndex = extIdx;
         });
-        _applyStreamSettings();
       }
     } else if (monitors.length <= 1 && _selectedMonitorIndex != 0) {
-      // Extended monitor removed on PC -> revert to primary monitor
       setState(() {
         _selectedMonitorIndex = 0;
       });
-      _applyStreamSettings();
     }
     if (mounted) setState(() {});
   }
@@ -185,13 +183,17 @@ class _DualMonitorScreenState extends State<DualMonitorScreen> {
     _conn.removeListener(_onConnChanged);
     _conn.monitorsNotifier.removeListener(_onMonitorsChanged);
     _conn.vddStatusNotifier.removeListener(_onVddChanged);
+    _conn.driverStatusNotifier.removeListener(_onVddChanged);
+    _conn.featureStateNotifier.removeListener(_onVddChanged);
     _conn.screenFrameNotifier.removeListener(_onFrameReceived);
     _conn.streamConfigNotifier.removeListener(_onStreamConfigChanged);
     _decodedImage?.dispose();
     _decodedImage = null;
 
-    // CRUCIAL: Immediately stop screen capture and streaming on PC when exiting
-    _conn.stopScreenStream();
+    // CRUCIAL: Reset Monitor Mode strictly OFF on PC & Phone when leaving Display Hub
+    if (_conn.isMonitorModeEnabled || _conn.isScreenStreaming) {
+      _conn.setMonitorModeEnabled(false);
+    }
 
     // Restore portrait and landscape
     SystemChrome.setPreferredOrientations([
@@ -856,7 +858,11 @@ class _DualMonitorScreenState extends State<DualMonitorScreen> {
 
   Widget _buildDisplayLaunchHub() {
     final vdd = _conn.vddStatusNotifier.value;
-    final bool vddInstalled = vdd['installed'] == true;
+    final drv = _conn.driverStatus;
+    final bool vddInstalled = (vdd['installed'] == true) || (drv['vdd_installed'] == true);
+    final bool rebootPending = drv['reboot_pending'] == true;
+    final String drvNotice = (drv['notice'] ?? '').toString();
+    final bool modeOn = _conn.isMonitorModeEnabled;
     final String connType = _conn.address.startsWith('127.0.0.1') ? 'USB' : 'Wi-Fi';
 
     return NeuBackground(
@@ -894,6 +900,33 @@ class _DualMonitorScreenState extends State<DualMonitorScreen> {
                       ),
                     ),
                     const Spacer(),
+                    NeuButton(
+                      borderRadius: 14,
+                      highlighted: modeOn,
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                      onTap: () {
+                        _conn.setMonitorModeEnabled(!modeOn);
+                        if (!modeOn) {
+                          _conn.requestMonitors();
+                        }
+                      },
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            modeOn ? Icons.visibility_rounded : Icons.visibility_off_rounded,
+                            color: Colors.white,
+                            size: 13,
+                          ),
+                          const SizedBox(width: 6),
+                          Text(
+                            modeOn ? 'Mode: ON' : 'Mode: OFF',
+                            style: const TextStyle(color: Colors.white, fontSize: 10.5, fontWeight: FontWeight.w700),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 8),
                     NeuWell(
                       borderRadius: 14,
                       lit: true,
@@ -917,6 +950,34 @@ class _DualMonitorScreenState extends State<DualMonitorScreen> {
                 ),
               ),
             ),
+
+            if (rebootPending || drvNotice.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 2, 16, 4),
+                child: NeuCard(
+                  borderRadius: 14,
+                  highlighted: rebootPending,
+                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                  child: Row(
+                    children: [
+                      Icon(
+                        rebootPending ? Icons.restart_alt_rounded : Icons.info_outline_rounded,
+                        color: Colors.white,
+                        size: 16,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          rebootPending
+                              ? 'PC Restart Required: Reboot your Windows PC to activate newly installed drivers.'
+                              : drvNotice,
+                          style: const TextStyle(color: Colors.white, fontSize: 11, fontWeight: FontWeight.w600),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
 
             // Content Area
             Expanded(
@@ -1054,14 +1115,14 @@ class _DualMonitorScreenState extends State<DualMonitorScreen> {
                                       Icon(Icons.info_outline_rounded, color: Colors.white, size: 16),
                                       SizedBox(width: 8),
                                       Text(
-                                        'Driver Required for 2nd Monitor',
+                                        'Optional Driver for 2nd Monitor',
                                         style: TextStyle(color: Colors.white, fontSize: 11, fontWeight: FontWeight.w700),
                                       ),
                                     ],
                                   ),
                                   const SizedBox(height: 4),
                                   const Text(
-                                    'Stream Display 1 with zero drivers, or install the Virtual Display Driver on PC below.',
+                                    'Stream Display 1 with 0 drivers, or press [Y] in PC terminal to auto-install Virtual Display Driver.',
                                     style: TextStyle(color: NeuColors.textSecondary, fontSize: 9.5),
                                   ),
                                   const SizedBox(height: 8),
@@ -1070,17 +1131,16 @@ class _DualMonitorScreenState extends State<DualMonitorScreen> {
                                     highlighted: true,
                                     padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
                                     onTap: () {
-                                      _conn.controlVirtualDisplay('install');
-                                      _conn.setWindowsDisplayMode('extend');
+                                      _conn.requestDriverSetup(targets: const ['vdd']);
                                       ScaffoldMessenger.of(context).showSnackBar(
                                         const SnackBar(
-                                          content: Text('Installing driver on PC... Click "Yes" on Windows prompt!'),
+                                          content: Text('PC Terminal prompt opened — type [Y] on PC to install Virtual Display!'),
                                           backgroundColor: Color(0xFF141418),
                                         ),
                                       );
                                     },
                                     child: const Text(
-                                      'Install Virtual Display Driver',
+                                      'Prompt PC Setup [Y]',
                                       style: TextStyle(color: Colors.white, fontSize: 10.5, fontWeight: FontWeight.w700),
                                     ),
                                   ),

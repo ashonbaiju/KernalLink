@@ -138,6 +138,10 @@ def _is_virtual_name(name: str) -> bool:
         or "virtual speaker" in nl
         or "audiorelay" in nl
         or "phone audio" in nl
+        or "vb-audio" in nl
+        or "vbaudio" in nl
+        or "cable input" in nl
+        or "cable output" in nl
     )
 
 
@@ -178,8 +182,11 @@ def ensure_virtual_speaker_identity(restart_audio_svc: bool = False) -> dict:
 
                         if (
                             "audiorelayvirtualspeaker" in hwid
+                            or "vbaudio" in hwid
                             or "kernallink" in ep_name.lower()
                             or "virtual speaker" in ep_name.lower()
+                            or "vb-audio" in ep_name.lower()
+                            or "cable input" in ep_name.lower()
                             or "audiorelay" in ep_desc.lower()
                         ):
                             result["found"] = True

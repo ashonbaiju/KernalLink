@@ -27,13 +27,20 @@ class _AudioControllerScreenState extends State<AudioControllerScreen>
 
     _audio.addListener(_onAudioUpdated);
     _conn.addListener(_onAudioUpdated);
-    _audio.requestPcAudioStatus();
+    _conn.driverStatusNotifier.addListener(_onAudioUpdated);
+    _conn.featureStateNotifier.addListener(_onAudioUpdated);
+    // Strictly On-Demand: ZERO audio status queries on open until Audio Mode is turned ON.
+    if (_audio.isAudioModeEnabled) {
+      _audio.requestPcAudioStatus();
+    }
   }
 
   @override
   void dispose() {
     _audio.removeListener(_onAudioUpdated);
     _conn.removeListener(_onAudioUpdated);
+    _conn.driverStatusNotifier.removeListener(_onAudioUpdated);
+    _conn.featureStateNotifier.removeListener(_onAudioUpdated);
     _animCtrl.dispose();
     super.dispose();
   }
@@ -49,11 +56,18 @@ class _AudioControllerScreenState extends State<AudioControllerScreen>
 
   @override
   Widget build(BuildContext context) {
+    final bool isAudioOn = _audio.isAudioModeEnabled || _conn.pcAudioModeEnabled;
+    final drv = _conn.driverStatus;
+    final bool virtualDriverInstalled = drv.containsKey('virtual_audio_installed')
+        ? drv['virtual_audio_installed'] == true
+        : _audio.virtualAvailable;
+    final bool rebootPending = drv['reboot_pending'] == true;
+    final String drvNotice = (drv['notice'] ?? '').toString();
     final bool isStreaming = _audio.isStreaming;
     final bool isSocketLive = _audio.socketConnected;
     final bool isVirtualActive = _audio.isVirtualSpeakerDefault;
     final bool isSwitching = _audio.isSwitching;
-    final String activeDev = _audio.activePcDevice;
+    final String activeDev = isAudioOn ? _audio.activePcDevice : 'Standby (Audio Mode OFF)';
     final double rxMb = _audio.bytesReceived / (1024 * 1024);
     final String connType = _conn.address.startsWith('127.0.0.1') ? 'USB' : 'Wi-Fi';
     final String latencyText =
@@ -171,9 +185,9 @@ class _AudioControllerScreenState extends State<AudioControllerScreen>
                               const SizedBox(height: 16),
 
                               Text(
-                                !isStreaming
-                                    ? 'Audio Relay Standby'
-                                    : (isSocketLive ? 'Streaming Laptop Audio' : 'Connecting to PC Audio...'),
+                                isStreaming
+                                    ? (isSocketLive ? 'Streaming Laptop Audio' : 'Connecting to PC Audio...')
+                                    : (isAudioOn ? 'PC Audio Mode Armed (Ready)' : 'Audio Relay Standby (OFF)'),
                                 style: const TextStyle(
                                   color: Colors.white,
                                   fontSize: 16,
@@ -183,7 +197,9 @@ class _AudioControllerScreenState extends State<AudioControllerScreen>
                               const SizedBox(height: 4),
                               Text(
                                 !isStreaming
-                                    ? 'Tap Start to stream PC sound directly to this phone'
+                                    ? (isAudioOn
+                                        ? 'PC audio relay active — tap Start to listen on phone'
+                                        : 'Zero audio packets active until you tap Start Audio Stream')
                                     : (isSocketLive
                                         ? '48,000 Hz Stereo PCM • ${rxMb.toStringAsFixed(2)} MB Received'
                                         : 'Waiting for audio relay port 8891'),
@@ -200,7 +216,7 @@ class _AudioControllerScreenState extends State<AudioControllerScreen>
                                       highlighted: !isStreaming,
                                       padding: const EdgeInsets.symmetric(vertical: 13),
                                       onTap: () {
-                                        if (isStreaming) {
+                                        if (isStreaming || isAudioOn) {
                                           _audio.stopStream();
                                         } else {
                                           _audio.startStream();
@@ -210,13 +226,13 @@ class _AudioControllerScreenState extends State<AudioControllerScreen>
                                         mainAxisAlignment: MainAxisAlignment.center,
                                         children: [
                                           Icon(
-                                            isStreaming ? Icons.stop_rounded : Icons.play_arrow_rounded,
+                                            (isStreaming || isAudioOn) ? Icons.stop_rounded : Icons.play_arrow_rounded,
                                             color: Colors.white,
                                             size: 18,
                                           ),
                                           const SizedBox(width: 6),
                                           Text(
-                                            isStreaming ? 'Stop Audio Stream' : 'Start Audio Stream',
+                                            (isStreaming || isAudioOn) ? 'Stop Audio Stream' : 'Start Audio Stream',
                                             style: const TextStyle(
                                               color: Colors.white,
                                               fontSize: 12.5,
@@ -231,7 +247,18 @@ class _AudioControllerScreenState extends State<AudioControllerScreen>
                                   NeuButton(
                                     borderRadius: 16,
                                     padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
-                                    onTap: () => _audio.triggerPcChime(),
+                                    onTap: () {
+                                      if (!isAudioOn) {
+                                        ScaffoldMessenger.of(context).showSnackBar(
+                                          const SnackBar(
+                                            content: Text('Start Audio Stream first to play test sound.'),
+                                            backgroundColor: Color(0xFF141418),
+                                          ),
+                                        );
+                                        return;
+                                      }
+                                      _audio.triggerPcChime();
+                                    },
                                     child: const Text(
                                       'Test Sound',
                                       style: TextStyle(
@@ -247,6 +274,68 @@ class _AudioControllerScreenState extends State<AudioControllerScreen>
                           ),
                         ),
                       ),
+
+                      if (!virtualDriverInstalled || rebootPending || drvNotice.isNotEmpty) ...[
+                        const SizedBox(height: 12),
+                        NeuCard(
+                          borderRadius: 18,
+                          highlighted: rebootPending,
+                          padding: const EdgeInsets.all(14),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Row(
+                                children: [
+                                  Icon(
+                                    rebootPending ? Icons.restart_alt_rounded : Icons.info_outline_rounded,
+                                    color: Colors.white,
+                                    size: 16,
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Expanded(
+                                    child: Text(
+                                      rebootPending
+                                          ? 'PC Restart Required'
+                                          : 'Optional Virtual Speaker Driver (VB-CABLE)',
+                                      style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.w700),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 6),
+                              Text(
+                                rebootPending
+                                    ? 'Drivers installed! Restart your Windows PC so Virtual Speaker activates.'
+                                    : (drvNotice.isNotEmpty
+                                        ? drvNotice
+                                        : 'Laptop Speaker Mirror works right now with 0 drivers. Install VB-CABLE via PC terminal [Y] only for private Phone-Only audio.'),
+                                style: const TextStyle(color: NeuColors.textSecondary, fontSize: 11, height: 1.35),
+                              ),
+                              if (!virtualDriverInstalled && _conn.isConnected) ...[
+                                const SizedBox(height: 10),
+                                NeuButton(
+                                  borderRadius: 12,
+                                  highlighted: true,
+                                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                                  onTap: () {
+                                    _conn.requestDriverSetup(targets: const ['virtual_audio']);
+                                    ScaffoldMessenger.of(context).showSnackBar(
+                                      const SnackBar(
+                                        content: Text('PC Terminal prompt opened — press [Y] on PC to install Virtual Speaker!'),
+                                        backgroundColor: Color(0xFF141418),
+                                      ),
+                                    );
+                                  },
+                                  child: const Text(
+                                    'Prompt PC Driver Setup [Y]',
+                                    style: TextStyle(color: Colors.white, fontSize: 11, fontWeight: FontWeight.w700),
+                                  ),
+                                ),
+                              ],
+                            ],
+                          ),
+                        ),
+                      ],
 
                       const SizedBox(height: 16),
 
@@ -284,9 +373,20 @@ class _AudioControllerScreenState extends State<AudioControllerScreen>
                         delayMs: 60,
                         child: NeuButton(
                           borderRadius: 20,
-                          highlighted: isVirtualActive,
+                          highlighted: isVirtualActive && isAudioOn,
                           padding: const EdgeInsets.all(14),
-                          onTap: () => _audio.switchPcAudioDevice('virtual'),
+                          onTap: () {
+                            if (!isAudioOn) {
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                const SnackBar(
+                                  content: Text('Start Audio Stream first before switching outputs.'),
+                                  backgroundColor: Color(0xFF141418),
+                                ),
+                              );
+                              return;
+                            }
+                            _audio.switchPcAudioDevice('virtual');
+                          },
                           child: Row(
                             children: [
                               NeuWell(
@@ -332,9 +432,20 @@ class _AudioControllerScreenState extends State<AudioControllerScreen>
                         delayMs: 100,
                         child: NeuButton(
                           borderRadius: 20,
-                          highlighted: !isVirtualActive && _conn.isConnected,
+                          highlighted: !isVirtualActive && isAudioOn && _conn.isConnected,
                           padding: const EdgeInsets.all(14),
-                          onTap: () => _audio.switchPcAudioDevice('speakers'),
+                          onTap: () {
+                            if (!isAudioOn) {
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                const SnackBar(
+                                  content: Text('Start Audio Stream first before switching outputs.'),
+                                  backgroundColor: Color(0xFF141418),
+                                ),
+                              );
+                              return;
+                            }
+                            _audio.switchPcAudioDevice('speakers');
+                          },
                           child: Row(
                             children: [
                               NeuWell(

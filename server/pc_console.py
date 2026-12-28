@@ -16,7 +16,7 @@ import subprocess
 import shutil
 from pathlib import Path
 import tkinter as tk
-from tkinter import messagebox
+from tkinter import messagebox, filedialog
 import customtkinter as ctk
 
 # Ensure working directory is the server directory
@@ -43,12 +43,24 @@ try:
 except ImportError:
     HAS_STREAMER = False
 
+try:
+    import driver_manager
+    HAS_DRIVER_MGR = True
+except ImportError:
+    HAS_DRIVER_MGR = False
+
 # Import audio streamer utilities
 try:
     import audio_streamer
     HAS_AUDIO = True
 except ImportError:
     HAS_AUDIO = False
+
+try:
+    import file_transfer
+    HAS_FILE_TRANSFER = True
+except ImportError:
+    HAS_FILE_TRANSFER = False
 
 
 def find_adb_path() -> str:
@@ -106,7 +118,8 @@ class TouchPCConsole(ctk.CTk):
         self.server_process = None
         self.adb_path = find_adb_path()
         self.tray_icon = None
-        self.auto_monitor_var = ctk.BooleanVar(value=True)
+        self.auto_monitor_var = ctk.BooleanVar(value=False)
+        self._manual_monitor_refresh = False
         self._last_mon_count = 0
         self._last_usb_connected = False
 
@@ -115,6 +128,7 @@ class TouchPCConsole(ctk.CTk):
         self._ws_conn = None
         self._live_server_status = {}
         self._live_audio_status = {}
+        self._live_file_status = {}
         self._closing = False
 
         # Build UI Components
@@ -321,7 +335,7 @@ class TouchPCConsole(ctk.CTk):
 
         self.lbl_dash_stream_pill = ctk.CTkLabel(
             audio_top,
-            text="AUDIO RELAY: CHECKING...",
+            text="AUDIO RELAY: STANDBY (OFF)",
             font=ctk.CTkFont(size=10, weight="bold"),
             text_color="#94A3B8",
         )
@@ -329,48 +343,69 @@ class TouchPCConsole(ctk.CTk):
 
         self.lbl_audio_dev = ctk.CTkLabel(
             card_audio,
-            text="Active Output: Detecting...",
+            text="Active Output: Standby (Turn ON Audio Stream when needed)",
             font=ctk.CTkFont(size=11, weight="bold"),
             text_color="#94A3B8",
         )
         self.lbl_audio_dev.pack(anchor="w", padx=16, pady=(0, 8))
 
-        # Row 1: Start / Stop Audio Stream & Stop Screen Stream
+        # Row 1: Two-way ON/OFF controls for Audio & Screen Modes + One-Click Optional Driver Setup
         stream_row = ctk.CTkFrame(card_audio, fg_color="transparent")
         stream_row.pack(fill="x", padx=16, pady=(0, 6))
 
         self.btn_dash_start_audio = ctk.CTkButton(
             stream_row,
-            text="1. START AUDIO STREAM",
+            text="1. START AUDIO",
             height=32,
             font=ctk.CTkFont(size=11, weight="bold"),
             fg_color="#059669",
             hover_color="#047857",
             command=self._start_audio_stream,
         )
-        self.btn_dash_start_audio.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        self.btn_dash_start_audio.pack(side="left", fill="x", expand=True, padx=(0, 4))
 
         self.btn_dash_stop_audio = ctk.CTkButton(
             stream_row,
-            text="2. STOP AUDIO STREAM",
+            text="2. STOP AUDIO",
             height=32,
             font=ctk.CTkFont(size=11, weight="bold"),
             fg_color="#B91C1C",
             hover_color="#991B1B",
             command=self._stop_audio_stream,
         )
-        self.btn_dash_stop_audio.pack(side="left", fill="x", expand=True, padx=6)
+        self.btn_dash_stop_audio.pack(side="left", fill="x", expand=True, padx=4)
+
+        self.btn_dash_start_screen = ctk.CTkButton(
+            stream_row,
+            text="START SCREEN MODE",
+            height=32,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            fg_color="#2563EB",
+            hover_color="#1D4ED8",
+            command=self._start_screen_mode,
+        )
+        self.btn_dash_start_screen.pack(side="left", fill="x", expand=True, padx=4)
 
         self.btn_dash_stop_screen = ctk.CTkButton(
             stream_row,
-            text="5. STOP SCREEN STREAM",
+            text="STOP SCREEN MODE",
             height=32,
             font=ctk.CTkFont(size=11, weight="bold"),
             fg_color="#475569",
             hover_color="#334155",
             command=self._stop_screen_stream,
         )
-        self.btn_dash_stop_screen.pack(side="left", fill="x", expand=True, padx=(6, 0))
+        self.btn_dash_stop_screen.pack(side="left", fill="x", expand=True, padx=4)
+
+        ctk.CTkButton(
+            stream_row,
+            text="SETUP DRIVERS",
+            height=32,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            fg_color="#7C3AED",
+            hover_color="#6D28D9",
+            command=self._install_missing_drivers,
+        ).pack(side="left", fill="x", expand=True, padx=(4, 0))
 
         # Row 2: Virtual Speaker / System Speakers / Win Output Flyout
         audio_btn_box = ctk.CTkFrame(card_audio, fg_color="transparent")
@@ -405,6 +440,81 @@ class TouchPCConsole(ctk.CTk):
             hover_color="#4338CA",
             command=self._open_win_audio_flyout,
         ).pack(side="left", fill="x", expand=True, padx=(6, 0))
+
+        # 1.75 Shared Folder & Two-Way File Transfer Card (Port 8892, On-Demand)
+        card_files = ctk.CTkFrame(container, fg_color="#181B29", corner_radius=12)
+        card_files.pack(fill="x", pady=(0, 12), padx=4)
+
+        file_top = ctk.CTkFrame(card_files, fg_color="transparent")
+        file_top.pack(fill="x", padx=16, pady=(12, 4))
+
+        ctk.CTkLabel(
+            file_top,
+            text="TWO-WAY SHARED FOLDER & HEAVY FILE TRANSFER (PORT 8892)",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            text_color="#E2E8F0",
+        ).pack(side="left")
+
+        self.lbl_file_pill = ctk.CTkLabel(
+            file_top,
+            text="FILE SHARE: STANDBY (OFF)",
+            font=ctk.CTkFont(size=10, weight="bold"),
+            text_color="#94A3B8",
+        )
+        self.lbl_file_pill.pack(side="right")
+
+        default_dir_text = str(file_transfer.get_shared_dir()) if HAS_FILE_TRANSFER else "~/Documents/KernalLink Shared"
+        self.lbl_file_dir = ctk.CTkLabel(
+            card_files,
+            text=f"Folder: {default_dir_text}  ·  0 files listed",
+            font=ctk.CTkFont(size=11),
+            text_color="#94A3B8",
+            justify="left",
+        )
+        self.lbl_file_dir.pack(anchor="w", padx=16, pady=(0, 8))
+
+        file_btn_row = ctk.CTkFrame(card_files, fg_color="transparent")
+        file_btn_row.pack(fill="x", padx=16, pady=(0, 12))
+
+        ctk.CTkButton(
+            file_btn_row,
+            text="START FILE SHARE",
+            height=32,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            fg_color="#059669",
+            hover_color="#047857",
+            command=self._start_file_share,
+        ).pack(side="left", fill="x", expand=True, padx=(0, 4))
+
+        ctk.CTkButton(
+            file_btn_row,
+            text="STOP FILE SHARE",
+            height=32,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            fg_color="#B91C1C",
+            hover_color="#991B1B",
+            command=self._stop_file_share,
+        ).pack(side="left", fill="x", expand=True, padx=4)
+
+        ctk.CTkButton(
+            file_btn_row,
+            text="OPEN SHARED FOLDER",
+            height=32,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            fg_color="#2563EB",
+            hover_color="#1D4ED8",
+            command=self._open_shared_folder,
+        ).pack(side="left", fill="x", expand=True, padx=4)
+
+        ctk.CTkButton(
+            file_btn_row,
+            text="CHANGE FOLDER",
+            height=32,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            fg_color="#334155",
+            hover_color="#475569",
+            command=self._change_shared_folder,
+        ).pack(side="left", fill="x", expand=True, padx=(4, 0))
 
         # 2. Server Live Activity & Log Box
         card_logs = ctk.CTkFrame(container, fg_color="#181B29", corner_radius=12)
@@ -749,33 +859,43 @@ class TouchPCConsole(ctk.CTk):
 
         self.btn_hero_activate = ctk.CTkButton(
             hero_btns,
-            text="ACTIVATE VIRTUAL MONITOR (DISPLAY 2)",
+            text="START SCREEN MODE (ON)",
             height=34,
             font=ctk.CTkFont(size=11, weight="bold"),
             fg_color="#10B981",
             hover_color="#059669",
-            command=self._install_vdd,
+            command=self._start_screen_mode,
         )
         self.btn_hero_activate.pack(side="left", padx=(0, 8))
 
         ctk.CTkButton(
             hero_btns,
-            text="EXTEND DISPLAYS (Win+P)",
+            text="STOP SCREEN MODE (OFF)",
             height=34,
             font=ctk.CTkFont(size=11, weight="bold"),
-            fg_color="#2563EB",
-            hover_color="#1D4ED8",
-            command=lambda: self._set_display_mode("extend"),
+            fg_color="#B91C1C",
+            hover_color="#991B1B",
+            command=self._stop_screen_stream,
         ).pack(side="left", padx=8)
 
         ctk.CTkButton(
             hero_btns,
-            text="OPEN DISPLAY SETTINGS",
+            text="REFRESH DISPLAYS",
+            height=34,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            fg_color="#2563EB",
+            hover_color="#1D4ED8",
+            command=self._trigger_manual_monitor_refresh,
+        ).pack(side="left", padx=8)
+
+        ctk.CTkButton(
+            hero_btns,
+            text="SETUP DRIVERS",
             height=34,
             font=ctk.CTkFont(size=11, weight="bold"),
             fg_color="#6366F1",
             hover_color="#4F46E5",
-            command=self._open_win_display_settings,
+            command=self._install_missing_drivers,
         ).pack(side="left", padx=(8, 0))
 
         # 1. Detected Monitors Card
@@ -794,9 +914,9 @@ class TouchPCConsole(ctk.CTk):
 
         self.mon_count_lbl = ctk.CTkLabel(
             m_head,
-            text="Scanning displays...",
+            text="Standby (Turn ON Screen Mode or Refresh)",
             font=ctk.CTkFont(size=11, weight="bold"),
-            text_color="#FBBF24",
+            text_color="#94A3B8",
         )
         self.mon_count_lbl.pack(side="right")
 
@@ -1055,7 +1175,7 @@ class TouchPCConsole(ctk.CTk):
 
         self.lbl_footer = ctk.CTkLabel(
             status_bar,
-            text="KernalLink PC Control Panel Ready · Ports 8889 / 8890 / 8891",
+            text="KernalLink PC Control Panel Ready · Ports 8889 / 8890 / 8891 / 8892",
             font=ctk.CTkFont(size=10),
             text_color="#64748B",
         )
@@ -1088,10 +1208,28 @@ class TouchPCConsole(ctk.CTk):
                                 self._live_server_status = msg
                                 if isinstance(msg.get("audio"), dict):
                                     self._live_audio_status = msg["audio"]
+                                if isinstance(msg.get("file"), dict):
+                                    self._live_file_status = msg["file"]
                                 self.after(0, self._update_audio_status)
+                                self.after(0, self._update_file_status)
+                            elif mtype == "feature_state":
+                                self._live_server_status["screen_on"] = msg.get("screen_on", False)
+                                self._live_server_status["audio_on"] = msg.get("audio_on", False)
+                                self._live_server_status["file_on"] = msg.get("file_on", False)
+                                if msg.get("shared_dir"):
+                                    self._live_server_status["shared_dir"] = msg.get("shared_dir")
+                                if not msg.get("audio_on", False):
+                                    self._live_audio_status = {}
+                                if not msg.get("file_on", False):
+                                    self._live_file_status = {}
+                                self.after(0, self._update_audio_status)
+                                self.after(0, self._update_file_status)
                             elif mtype == "audio_status":
                                 self._live_audio_status = msg
                                 self.after(0, self._update_audio_status)
+                            elif mtype == "file_list":
+                                self._live_file_status = msg
+                                self.after(0, self._update_file_status)
                         except Exception:
                             pass
             except Exception:
@@ -1139,8 +1277,12 @@ class TouchPCConsole(ctk.CTk):
             text="Active IPs: " + ", ".join(f"{ip}:8889" for ip in ips[:3])
         )
 
-        # Refresh monitors
-        if HAS_STREAMER:
+        # Refresh displays strictly on-demand (when Screen Mode is ON or user clicks Refresh Displays)
+        screen_on = bool(self._live_server_status.get("screen_on", False))
+        audio_on = bool(self._live_server_status.get("audio_on", False))
+        file_on = bool(self._live_server_status.get("file_on", False))
+        if HAS_STREAMER and (screen_on or self._manual_monitor_refresh):
+            self._manual_monitor_refresh = False
             monitors = screen_streamer.get_all_monitors()
             count = len(monitors)
             if count <= 1:
@@ -1154,12 +1296,10 @@ class TouchPCConsole(ctk.CTk):
                     text_color="#10B981",
                 )
 
-            # Update visual display tiles if changed
             if count != self._last_mon_count:
                 self._last_mon_count = count
                 self._update_monitor_tiles(monitors)
 
-            # Update Virtual Display Driver status
             vdd = screen_streamer.check_virtual_display_status()
             if vdd.get("enabled"):
                 self.vdd_status_lbl.configure(
@@ -1167,30 +1307,29 @@ class TouchPCConsole(ctk.CTk):
                     text_color="#34D399",
                 )
                 self.btn_hero_activate.configure(
-                    text="VIRTUAL MONITOR ACTIVE (DISPLAY 2 READY)",
+                    text="SCREEN MODE ACTIVE",
                     fg_color="#059669",
                 )
             elif vdd.get("installed"):
                 self.vdd_status_lbl.configure(
-                    text="Virtual Display (Root\\MttVDD): INSTALLED but DISABLED (Click 'INSTALL' to activate)",
+                    text="Virtual Display (Root\\MttVDD): INSTALLED (Ready on Extend)",
                     text_color="#FBBF24",
                 )
             else:
                 self.vdd_status_lbl.configure(
-                    text="Virtual Display Driver: NOT INSTALLED (Click 'INSTALL' below for 1-Click Setup)",
+                    text="Virtual Display Driver: NOT INSTALLED (Optional for Display 2)",
                     text_color="#94A3B8",
                 )
 
-            # Update Spacedesk status
             sd = screen_streamer.get_spacedesk_status()
             if sd.get("running"):
                 self.sd_status_lbl.configure(
-                    text="Spacedesk Service: ACTIVE (Port 28252 Listening · Virtual Display Driver Ready)",
+                    text="Spacedesk Service: ACTIVE (Port 28252 Listening)",
                     text_color="#34D399",
                 )
             elif sd.get("installed"):
                 self.sd_status_lbl.configure(
-                    text="Spacedesk Service: STOPPED (Click 'START SPACEDESK SERVICE' to enable virtual display)",
+                    text="Spacedesk Service: STOPPED",
                     text_color="#F87171",
                 )
             else:
@@ -1198,8 +1337,26 @@ class TouchPCConsole(ctk.CTk):
                     text="Spacedesk Driver: NOT INSTALLED",
                     text_color="#94A3B8",
                 )
+        else:
+            # Strict dormant standby: fast registry check only, zero monitor/COM/WMI polling
+            self.mon_count_lbl.configure(
+                text="Standby (OFF — Zero display polling until started)",
+                text_color="#94A3B8",
+            )
+            self.btn_hero_activate.configure(
+                text="START SCREEN MODE (ON)",
+                fg_color="#10B981",
+            )
+            if HAS_DRIVER_MGR:
+                drv = driver_manager.detect_driver_status(deep_audio_probe=False)
+                self.vdd_status_lbl.configure(
+                    text="Virtual Display Driver: INSTALLED (Standby)"
+                    if drv.get("vdd_installed")
+                    else "Virtual Display Driver: Optional (Display 1 Mirror ready with 0 drivers)",
+                    text_color="#34D399" if drv.get("vdd_installed") else "#94A3B8",
+                )
 
-        # Check USB phone status via ADB
+        # Check USB phone status via ADB (Port 8889 only unless Audio Mode is explicitly ON)
         usb_detected = False
         if self.adb_path:
             try:
@@ -1214,14 +1371,16 @@ class TouchPCConsole(ctk.CTk):
                         fg_color="#065F46",
                         text_color="#6EE7B7",
                     )
-                    # If auto-monitor enabled and newly connected
-                    if self.auto_monitor_var.get() and not self._last_usb_connected:
+                    if not self._last_usb_connected:
                         subprocess.run([self.adb_path, "reverse", "tcp:8889", "tcp:8889"], capture_output=True, timeout=2, creationflags=flags)
-                        subprocess.run([self.adb_path, "reverse", "tcp:8891", "tcp:8891"], capture_output=True, timeout=2, creationflags=flags)
-                        self.log_textbox.insert("end", f"[OK] USB Phone '{devs[0]}' connected! Reversed ports 8889 & 8891.\n")
-                        if HAS_STREAMER:
+                        if audio_on:
+                            subprocess.run([self.adb_path, "reverse", "tcp:8891", "tcp:8891"], capture_output=True, timeout=2, creationflags=flags)
+                        if file_on:
+                            subprocess.run([self.adb_path, "reverse", "tcp:8892", "tcp:8892"], capture_output=True, timeout=2, creationflags=flags)
+                        self.log_textbox.insert("end", f"[OK] USB Phone '{devs[0]}' connected! Reversed port 8889.\n")
+                        if self.auto_monitor_var.get() and HAS_STREAMER:
                             screen_streamer.switch_display_mode("extend")
-                            self.log_textbox.insert("end", "[*] Auto-extended Windows desktop to Phone Monitor (Display 2).\n")
+                            self.log_textbox.insert("end", "[*] Auto-extended Windows desktop (user opt-in).\n")
                 else:
                     self.usb_badge.configure(
                         text="USB: STANDBY",
@@ -1232,11 +1391,66 @@ class TouchPCConsole(ctk.CTk):
                 pass
         self._last_usb_connected = usb_detected
 
-        # Refresh Audio Relay Status
+        # Refresh Audio Relay & File Share Status UI from live WS state only
         self._update_audio_status()
+        self._update_file_status()
 
         # Schedule next refresh
         self.after(2000, self._periodic_status_refresh)
+
+    def _trigger_manual_monitor_refresh(self):
+        self._manual_monitor_refresh = True
+        self._send_ws_cmd({"type": "get_server_status", "deep": True})
+        self._periodic_status_refresh()
+
+    def _start_screen_mode(self):
+        if self._send_ws_cmd({"type": "monitor_mode_control", "action": "start"}):
+            self._manual_monitor_refresh = True
+            self.log_textbox.insert("end", "[OK] External Monitor / Screen Mode turned ON (Synced to Phone).\n")
+        else:
+            self.log_textbox.insert("end", "[!] Start KernalLink Server first to control Screen Mode.\n")
+
+    def _install_missing_drivers(self):
+        if not HAS_DRIVER_MGR:
+            self._install_vdd()
+            return
+        st = driver_manager.detect_driver_status(deep_audio_probe=False)
+        missing = st.get("missing", [])
+        if not missing:
+            messagebox.showinfo(
+                "Drivers Ready",
+                "All optional drivers (Virtual Display, Virtual Speaker, ViGEmBus) are already installed!\n"
+                + ("Note: A Windows restart is pending to finalize driver activation." if st.get("reboot_pending") else ""),
+            )
+            return
+        msg = (
+            "The following optional driver(s) are not installed:\n\n"
+            f"{driver_manager.format_driver_checklist(st)}\n\n"
+            "Download and install them now in a single elevated step?"
+        )
+        if not messagebox.askyesno("Optional Driver Setup", msg):
+            return
+        self.log_textbox.insert("end", "[*] Downloading & installing missing optional drivers...\n")
+
+        def _worker():
+            res = driver_manager.install_drivers_bundle(
+                missing,
+                progress_cb=lambda line: self.after(0, lambda m=line: self.log_textbox.insert("end", m + "\n")),
+            )
+
+            def _done():
+                if res.get("reboot_required"):
+                    messagebox.showwarning(
+                        "Restart Required",
+                        "Optional drivers were installed!\n\n"
+                        "Please RESTART your Windows PC now so Windows activates the new Audio / Display drivers.",
+                    )
+                else:
+                    messagebox.showinfo("Setup Complete", res.get("message", "Drivers installed cleanly!"))
+
+            self.after(0, _done)
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _start_audio_stream(self):
         if self._send_ws_cmd({"type": "audio_relay_control", "action": "start"}):
@@ -1253,8 +1467,8 @@ class TouchPCConsole(ctk.CTk):
             self._update_audio_status()
 
     def _stop_screen_stream(self):
-        if self._send_ws_cmd({"type": "screen_stop_all"}):
-            self.log_textbox.insert("end", "[*] Stopped all active phone screen/monitor streams.\n")
+        if self._send_ws_cmd({"type": "monitor_mode_control", "action": "stop"}):
+            self.log_textbox.insert("end", "[*] Stopped Screen/Monitor Mode (reset to OFF on PC & Phone).\n")
         else:
             self.log_textbox.insert("end", "[!] Start KernalLink Server first to control active screen streams.\n")
 
@@ -1280,6 +1494,55 @@ class TouchPCConsole(ctk.CTk):
             audio_streamer.set_windows_playback_device("speakers")
             self._update_audio_status()
         self.log_textbox.insert("end", "[*] Switched Windows Output -> Laptop System Speakers (Mirror).\n")
+
+    def _start_file_share(self):
+        if self._send_ws_cmd({"type": "file_mode_control", "action": "start"}):
+            self.log_textbox.insert("end", "[OK] Started Two-Way File Share Server (Port 8892).\n")
+        else:
+            self.log_textbox.insert("end", "[!] Start KernalLink Server first to enable File Share.\n")
+
+    def _stop_file_share(self):
+        if self._send_ws_cmd({"type": "file_mode_control", "action": "stop"}):
+            self.log_textbox.insert("end", "[*] Stopped File Share Server (Port 8892 released).\n")
+
+    def _open_shared_folder(self):
+        if self._send_ws_cmd({"type": "file_mode_control", "action": "open_folder"}):
+            self.log_textbox.insert("end", "[*] Opened KernalLink Shared Folder in Windows Explorer.\n")
+        elif HAS_FILE_TRANSFER:
+            folder = file_transfer.open_shared_folder()
+            self.log_textbox.insert("end", f"[*] Opened Shared Folder: {folder}\n")
+
+    def _change_shared_folder(self):
+        initial = self._live_server_status.get("shared_dir") or (str(file_transfer.get_shared_dir()) if HAS_FILE_TRANSFER else None)
+        chosen = filedialog.askdirectory(title="Select KernalLink Shared Folder", initialdir=initial)
+        if not chosen:
+            return
+        if HAS_FILE_TRANSFER:
+            file_transfer.set_shared_dir(chosen)
+        self._send_ws_cmd({"type": "file_mode_control", "action": "set_dir", "path": chosen})
+        self.log_textbox.insert("end", f"[OK] Shared Folder updated: {chosen}\n")
+        self._update_file_status()
+
+    def _update_file_status(self):
+        try:
+            file_on = bool(self._live_server_status.get("file_on", False))
+            st = self._live_file_status if isinstance(self._live_file_status, dict) else {}
+            running = bool(st.get("running", file_on))
+            shared_dir = st.get("shared_dir") or self._live_server_status.get("shared_dir")
+            if not shared_dir and HAS_FILE_TRANSFER:
+                shared_dir = str(file_transfer.get_shared_dir())
+            files = st.get("files") if isinstance(st.get("files"), list) else None
+            cnt = len(files) if files is not None else int(st.get("file_count", 0))
+            if hasattr(self, "lbl_file_pill"):
+                self.lbl_file_pill.configure(
+                    text="FILE SHARE: ACTIVE (8892)" if running else "FILE SHARE: STANDBY (OFF)",
+                    text_color="#10B981" if running else "#94A3B8",
+                )
+            if hasattr(self, "lbl_file_dir"):
+                suffix = f"{cnt} item(s)" if running else "Standby (Opens automatically when Phone enters File Share)"
+                self.lbl_file_dir.configure(text=f"Folder: {shared_dir or 'Unknown'}  ·  {suffix}")
+        except Exception:
+            pass
 
     def _switch_specific_audio_device(self, dev_name: str):
         if not self._send_ws_cmd({"type": "switch_audio_device", "target": dev_name}) and HAS_AUDIO:
@@ -1367,21 +1630,19 @@ class TouchPCConsole(ctk.CTk):
 
     def _update_audio_status(self):
         try:
-            # Prefer real live state from Master Server over WS, fallback to local device query
             live = self._live_audio_status
-            if live and isinstance(live.get("relay"), dict):
+            audio_on = bool(self._live_server_status.get("audio_on", False))
+            if live and isinstance(live.get("relay"), dict) and not live.get("dormant", False):
                 is_virt = live.get("is_virtual_default", False)
                 dev = live.get("default_device", "Unknown")
                 st = live.get("relay", {})
                 devices = live.get("devices", [])
-            elif HAS_AUDIO:
-                info = audio_streamer.get_audio_devices_info()
-                is_virt = info.get("is_virtual_default", False)
-                dev = info.get("default_device", "Unknown")
-                devices = info.get("devices", [])
-                st = {"running": is_port_in_use(8891), "clients": 0, "bytes_streamed": 0, "device": "Server Offline" if not is_port_in_use(8889) else "Connecting...", "mode": "auto"}
             else:
-                return
+                # Strict dormant standby: zero PortAudio/COM hardware queries while Audio Mode is OFF
+                is_virt = False
+                dev = "Standby (Turn ON Audio Stream to inspect)"
+                devices = []
+                st = {"running": audio_on, "clients": 0, "bytes_streamed": 0, "device": "Dormant", "mode": "auto"}
 
             relay_running = bool(st.get("running", False))
             self._render_audio_device_chips(devices)
@@ -1501,7 +1762,7 @@ class TouchPCConsole(ctk.CTk):
         my_pid = str(os.getpid())
         try:
             flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
-            for p_num in ("8889", "8890", "8891"):
+            for p_num in ("8889", "8890", "8891", "8892"):
                 res = subprocess.run(f"netstat -aon | findstr :{p_num}", shell=True, capture_output=True, text=True, creationflags=flags)
                 for ln in res.stdout.splitlines():
                     parts = ln.strip().split()
@@ -1598,17 +1859,28 @@ class TouchPCConsole(ctk.CTk):
                 text=True,
                 timeout=3,
             )
-            subprocess.run(
-                [self.adb_path, "reverse", "tcp:8891", "tcp:8891"],
-                capture_output=True,
-                text=True,
-                timeout=3,
-            )
+            audio_on = bool(self._live_server_status.get("audio_on", False))
+            file_on = bool(self._live_server_status.get("file_on", False))
+            if audio_on:
+                subprocess.run(
+                    [self.adb_path, "reverse", "tcp:8891", "tcp:8891"],
+                    capture_output=True,
+                    text=True,
+                    timeout=3,
+                )
+            if file_on:
+                subprocess.run(
+                    [self.adb_path, "reverse", "tcp:8892", "tcp:8892"],
+                    capture_output=True,
+                    text=True,
+                    timeout=3,
+                )
             if res_rev.returncode == 0:
-                self.log_textbox.insert("end", f"[OK] ADB Ports 8889 & 8891 reversed over USB to {devices[0]}!\n")
+                self.log_textbox.insert("end", f"[OK] ADB Port 8889 reversed over USB to {devices[0]}!\n")
                 messagebox.showinfo(
                     "USB Mode Connected!",
-                    f"Ports 8889 (Control) & 8891 (Audio) forwarded to {devices[0]} over USB!\n\n"
+                    f"Port 8889 (Control) forwarded to {devices[0]} over USB!\n"
+                    "(Port 8891 Audio activates automatically only when you turn Audio Sharing ON.)\n\n"
                     "On your phone app, tap:\n'USB Cable (ADB Reverse)' (127.0.0.1:8889) for 0.5ms latency!",
                 )
             else:

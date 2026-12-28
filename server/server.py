@@ -29,6 +29,13 @@ import virtual_gamepad as vg
 import input_handler
 import screen_streamer
 import audio_streamer
+import driver_manager
+import service_persistence
+import file_transfer
+
+IS_BACKGROUND_MODE = ("--background" in sys.argv)
+if IS_BACKGROUND_MODE and "--panel" not in sys.argv and "--gui" not in sys.argv:
+    service_persistence.detach_background_console()
 
 try:
     import pystray
@@ -40,6 +47,7 @@ except ImportError:
 # Constants & Port
 PORT = 8889
 AUDIO_PORT = 8891
+FILE_PORT = file_transfer.FILE_PORT
 
 # Map distinct ViGEm button flags to all recognized alias names
 BUTTON_FLAG_TO_NAMES = {
@@ -316,9 +324,17 @@ class TouchServer:
         self.gamepad = None
         self.connected_clients = set()
         self.panel_clients = set()
+        self.audio_clients = set()
+        self.file_clients = set()
         self.screen_sessions = {}
         self._packet_count = 0
+        self.screen_mode_enabled = False
         self.monitor_mode_enabled = False
+        self.audio_mode_enabled = False
+        self.file_mode_enabled = False
+        self.pending_setup_targets = []
+        self.awaiting_setup_confirm = False
+        self._setup_running = False
         self.current_fps = 60
         self.current_quality = 80
         self.current_scale = 1.0
@@ -326,11 +342,19 @@ class TouchServer:
         # Track primary (control) websocket per client IP for deduplication
         self._client_by_ip: dict = {}
         self._loop = None
-        # Audio relay server
+        # Audio relay server (strictly dormant until explicitly turned ON)
         self.audio_relay = audio_streamer.get_audio_relay(port=AUDIO_PORT)
         self.audio_relay.on_device_changed = self._on_external_audio_change
-        # Initialize virtual Xbox 360 controller immediately so RDR2 and Windows games detect it continuously
-        self.get_or_create_gamepad()
+        # Two-way streaming file transfer server (strictly dormant until File Share is opened/enabled)
+        self.file_server = file_transfer.FileTransferServer(
+            port=FILE_PORT,
+            shared_dir_provider=file_transfer.get_shared_dir,
+            on_files_changed=self._on_external_file_change,
+        )
+        self._file_watch_task = None
+        self._last_file_sig = None
+        # Initialize virtual Xbox 360 controller only if ViGEmBus is present; core PC features always work without it
+        self.get_or_create_gamepad(silent_if_missing=True)
         # Persistent WMI COM brightness controller + physical MAC addresses for Wake-on-LAN
         self.brightness_ctrl = _BrightnessController()
         self._mac_addresses = self._detect_mac_addresses()
@@ -520,18 +544,91 @@ class TouchServer:
         }
 
     def _on_external_audio_change(self):
-        """Called from AudioRelay thread when Windows output device changes externally (e.g. Win+Ctrl+V)."""
+        """Called from AudioRelay thread when Windows output device changes externally."""
+        if not self.audio_mode_enabled:
+            return
         if self._loop and not self._loop.is_closed():
             try:
                 asyncio.run_coroutine_threadsafe(self.broadcast_audio_status(), self._loop)
             except Exception:
                 pass
 
-    def build_audio_status_payload(self) -> dict:
+    def _on_external_file_change(self):
+        """Called when files in the PC shared folder change or an upload completes."""
+        if not self.file_mode_enabled:
+            return
+        if self._loop and not self._loop.is_closed():
+            try:
+                try:
+                    asyncio.get_running_loop()
+                    asyncio.create_task(self.broadcast_file_list(force=True))
+                except RuntimeError:
+                    asyncio.run_coroutine_threadsafe(self.broadcast_file_list(force=True), self._loop)
+            except Exception:
+                pass
+
+    def build_feature_state_payload(self) -> dict:
+        return {
+            "type": "feature_state",
+            "screen_on": bool(self.screen_mode_enabled),
+            "audio_on": bool(self.audio_mode_enabled and self.audio_relay.running),
+            "file_on": bool(self.file_mode_enabled and self.file_server.running),
+            "shared_dir": str(file_transfer.get_shared_dir()),
+            "screen_sessions": len(self.screen_sessions),
+            "monitor": self.current_monitor,
+        }
+
+    def build_driver_status_payload(self, notice: str = "", triggered_by: str = "") -> dict:
+        st = driver_manager.detect_driver_status(deep_audio_probe=self.audio_mode_enabled)
+        return {
+            "type": "driver_status",
+            **st,
+            "notice": notice,
+            "triggered_by": triggered_by,
+        }
+
+    async def broadcast_feature_state(self):
+        payload = json.dumps(self.build_feature_state_payload())
+        for ws in list(self.connected_clients | self.panel_clients):
+            try:
+                await ws.send(payload)
+            except Exception:
+                pass
+
+    async def broadcast_driver_status(self, notice: str = "", triggered_by: str = ""):
+        payload = json.dumps(self.build_driver_status_payload(notice=notice, triggered_by=triggered_by))
+        for ws in list(self.connected_clients | self.panel_clients):
+            try:
+                await ws.send(payload)
+            except Exception:
+                pass
+
+    def build_audio_status_payload(self, deep_probe: bool = None) -> dict:
+        if deep_probe is None:
+            deep_probe = self.audio_mode_enabled
+        if not deep_probe:
+            drv = driver_manager.detect_driver_status(deep_audio_probe=False)
+            return {
+                "type": "audio_status",
+                "dormant": True,
+                "default_device": "",
+                "is_virtual_default": False,
+                "virtual_available": drv.get("virtual_audio_installed", False),
+                "devices": [],
+                "relay": {
+                    "running": False,
+                    "port": AUDIO_PORT,
+                    "mode": getattr(self.audio_relay, "mode", "auto"),
+                    "device": "Dormant",
+                    "is_virtual": False,
+                    "clients": 0,
+                },
+            }
         info = audio_streamer.get_audio_devices_info()
         st = self.audio_relay.get_status()
         return {
             "type": "audio_status",
+            "dormant": False,
             "default_device": info.get("default_device", ""),
             "is_virtual_default": info.get("is_virtual_default", False),
             "virtual_available": info.get("virtual_available", False),
@@ -540,12 +637,149 @@ class TouchServer:
         }
 
     async def broadcast_audio_status(self):
-        payload = json.dumps(self.build_audio_status_payload())
-        for ws in list(self.connected_clients | self.panel_clients):
+        if not self.audio_mode_enabled:
+            return
+        payload = json.dumps(self.build_audio_status_payload(deep_probe=True))
+        for ws in list(self.audio_clients | self.panel_clients):
             try:
                 await ws.send(payload)
             except Exception:
                 pass
+
+    async def enable_audio_mode(self, websocket=None, source: str = "pc") -> bool:
+        self.audio_mode_enabled = True
+        if websocket is not None:
+            self.audio_clients.add(websocket)
+        started = await asyncio.to_thread(self.audio_relay.start)
+        await asyncio.to_thread(ensure_audio_adb_reverse, True)
+        await self.broadcast_feature_state()
+        await self.broadcast_audio_status()
+        drv = driver_manager.detect_driver_status(deep_audio_probe=True)
+        if not drv.get("virtual_audio_installed"):
+            note = "Audio Sharing active (Speaker Mirror). Install VB-CABLE Virtual Speaker in PC setup for private Phone-Only mode."
+            await self.broadcast_driver_status(notice=note, triggered_by=source)
+        return started
+
+    async def disable_audio_mode(self, reason: str = "stopped"):
+        was_enabled = self.audio_mode_enabled or self.audio_relay.running
+        self.audio_mode_enabled = False
+        self.audio_clients.clear()
+        if self.audio_relay.running:
+            await asyncio.to_thread(self.audio_relay.stop)
+        await asyncio.to_thread(ensure_audio_adb_reverse, False)
+        if was_enabled:
+            await self.broadcast_feature_state()
+
+    async def enable_screen_mode(self, websocket=None, monitor_index: int = None, source: str = "pc"):
+        self.screen_mode_enabled = True
+        self.monitor_mode_enabled = True
+        if monitor_index is not None:
+            self.current_monitor = int(monitor_index)
+        await self.broadcast_feature_state()
+        if self.current_monitor > 0:
+            drv = driver_manager.detect_driver_status(deep_audio_probe=False)
+            if not drv.get("vdd_installed"):
+                self.prompt_terminal_driver_setup(["vdd"], triggered_by=f"{source}_display2")
+                await self.broadcast_driver_status(
+                    notice="Display 2 requires Virtual Display Driver. Confirm [Y] in PC terminal or mirror Display 1.",
+                    triggered_by=source,
+                )
+
+    async def disable_screen_mode(self, reason: str = "monitor_mode_disabled"):
+        had_sessions = len(self.screen_sessions) > 0
+        was_enabled = self.screen_mode_enabled or self.monitor_mode_enabled or had_sessions
+        self.stop_all_screen_sessions()
+        self.screen_mode_enabled = False
+        self.monitor_mode_enabled = False
+        if was_enabled:
+            try:
+                vdd = screen_streamer.check_virtual_display_status()
+                if vdd.get("enabled"):
+                    screen_streamer.switch_display_mode("internal")
+            except Exception:
+                pass
+            await self.broadcast_feature_state()
+
+    def build_file_list_payload(self) -> dict:
+        shared_dir, files = file_transfer.list_shared_files()
+        return {
+            "type": "file_list",
+            "running": bool(self.file_server.running),
+            "port": FILE_PORT,
+            "shared_dir": str(shared_dir),
+            "files": files,
+        }
+
+    async def broadcast_file_list(self, force: bool = False):
+        if not self.file_mode_enabled:
+            return
+        shared_dir, files = await asyncio.to_thread(file_transfer.list_shared_files)
+        sig = (str(shared_dir), file_transfer.folder_signature(files))
+        if not force and sig == self._last_file_sig:
+            return
+        self._last_file_sig = sig
+        payload = json.dumps({
+            "type": "file_list",
+            "running": bool(self.file_server.running),
+            "port": FILE_PORT,
+            "shared_dir": str(shared_dir),
+            "files": files,
+        })
+        for ws in list(self.file_clients | self.panel_clients):
+            try:
+                await ws.send(payload)
+            except Exception:
+                pass
+
+    async def _watch_shared_folder_loop(self):
+        try:
+            while self.file_mode_enabled:
+                await asyncio.sleep(1.5)
+                if not self.file_mode_enabled:
+                    break
+                await self.broadcast_file_list(force=False)
+        except asyncio.CancelledError:
+            pass
+
+    async def enable_file_mode(self, websocket=None, source: str = "pc") -> bool:
+        self.file_mode_enabled = True
+        if websocket is not None:
+            self.file_clients.add(websocket)
+        started = await self.file_server.start()
+        await asyncio.to_thread(ensure_file_adb_reverse, True)
+        if self._file_watch_task is None or self._file_watch_task.done():
+            self._file_watch_task = asyncio.create_task(self._watch_shared_folder_loop())
+        await self.broadcast_feature_state()
+        await self.broadcast_file_list(force=True)
+        return started
+
+    async def disable_file_mode(self, reason: str = "stopped"):
+        was_enabled = self.file_mode_enabled or self.file_server.running
+        self.file_mode_enabled = False
+        self._last_file_sig = None
+        self.file_clients.clear()
+        if self._file_watch_task is not None and not self._file_watch_task.done():
+            self._file_watch_task.cancel()
+            self._file_watch_task = None
+        if self.file_server.running:
+            await self.file_server.stop()
+        await asyncio.to_thread(ensure_file_adb_reverse, False)
+        if was_enabled:
+            await self.broadcast_feature_state()
+
+    def prompt_terminal_driver_setup(self, targets: list, triggered_by: str = "user"):
+        drv = driver_manager.detect_driver_status(deep_audio_probe=False)
+        missing = [k for k in (targets or drv.get("missing", [])) if k in drv.get("missing", [])]
+        if not missing:
+            return drv
+        self.pending_setup_targets = missing
+        self.awaiting_setup_confirm = True
+        print("\n" + "=" * 66, flush=True)
+        print(f" [OPTIONAL DRIVERS NEEDED] (Requested by: {triggered_by})", flush=True)
+        print(driver_manager.format_driver_checklist(drv), flush=True)
+        print("=" * 66, flush=True)
+        print(" Download & install missing required drivers now? [Y/n]: ", end="", flush=True)
+        return drv
 
     def play_test_chime(self):
         audio_streamer.play_test_chime_async()
@@ -575,15 +809,20 @@ class TouchServer:
             except Exception:
                 pass
 
-    def get_or_create_gamepad(self):
+    def get_or_create_gamepad(self, silent_if_missing: bool = False):
         if self.gamepad is None:
+            if not driver_manager._has_vigembus_fast():
+                if not silent_if_missing:
+                    self.prompt_terminal_driver_setup(["vigembus"], triggered_by="gamepad")
+                return None
             try:
                 self.gamepad = vg.VX360Gamepad()
                 self.gamepad.reset()
                 self.gamepad.update()
-                print("[+] Emulated Xbox 360 controller initialized via ViGEmBus (Ready for RDR2 and all PC games)", flush=True)
+                print("[+] Emulated Xbox 360 controller initialized via ViGEmBus", flush=True)
             except Exception as e:
-                print(f"[!] Warning: Could not initialize ViGEmBus Xbox controller: {e}", flush=True)
+                if not silent_if_missing:
+                    print(f"[!] Warning: Could not initialize ViGEmBus Xbox controller: {e}", flush=True)
                 self.gamepad = None
         return self.gamepad
 
@@ -669,14 +908,16 @@ class TouchServer:
 
             self._client_by_ip[client_ip] = websocket
             self.connected_clients.add(websocket)
-            self.get_or_create_gamepad()
+            self.get_or_create_gamepad(silent_if_missing=True)
 
-        # Send welcome/handshake ack + initial PC telemetry
+        # Send welcome/handshake ack + lightweight telemetry, dormant feature state, and fast driver status
         await websocket.send(json.dumps({
             "type": "handshake_ack",
             "server": "KernalLink",
             "status": "ready"
         }))
+        await websocket.send(json.dumps(self.build_feature_state_payload()))
+        await websocket.send(json.dumps(self.build_driver_status_payload()))
         if not is_panel:
             await websocket.send(json.dumps(self.build_pc_telemetry_payload()))
 
@@ -783,8 +1024,27 @@ class TouchServer:
                         elif act in ("lock", "wake", "display_off"):
                             threading.Thread(target=self.execute_power_action, args=(act,), daemon=True).start()
 
-                    # --- DUAL MONITOR & SPACEDESK ENGINE ---
+                    # --- DUAL MONITOR & SPACEDESK ENGINE (STRICT ON-DEMAND GATED) ---
+                    elif msg_type == "monitor_mode_control":
+                        action = str(data.get("action", "")).lower()
+                        if action in ("start", "on", "enable"):
+                            mon = data.get("monitor")
+                            await self.enable_screen_mode(websocket, monitor_index=mon, source="panel" if is_panel else "mobile")
+                            monitors = screen_streamer.get_all_monitors()
+                            sd_status = screen_streamer.get_spacedesk_status()
+                            vdd_status = screen_streamer.check_virtual_display_status()
+                            await websocket.send(json.dumps({
+                                "type": "screen_meta",
+                                "monitors": monitors,
+                                "spacedesk": sd_status,
+                                "vdd": vdd_status,
+                            }))
+                        elif action in ("stop", "off", "disable"):
+                            await self.disable_screen_mode(reason="control_stop")
+
                     elif msg_type == "get_monitors":
+                        if not self.screen_mode_enabled and not (is_panel and data.get("force")):
+                            continue
                         monitors = screen_streamer.get_all_monitors()
                         sd_status = screen_streamer.get_spacedesk_status()
                         vdd_status = screen_streamer.check_virtual_display_status()
@@ -801,6 +1061,7 @@ class TouchServer:
                         # Terminate any existing session on this websocket first
                         if websocket in self.screen_sessions:
                             self.screen_sessions[websocket].stop()
+                            del self.screen_sessions[websocket]
 
                         quality = int(data.get("quality", self.current_quality))
                         fps = int(data.get("fps", self.current_fps))
@@ -809,18 +1070,22 @@ class TouchServer:
                         self.current_quality = quality
                         self.current_scale = scale
                         self.current_monitor = mon_idx
+                        self.screen_mode_enabled = True
+                        self.monitor_mode_enabled = True
 
-                        # If secondary display requested:
+                        # If secondary display requested, check optional Virtual Display Driver
                         if mon_idx > 0:
-                            self.monitor_mode_enabled = True
-                            status = screen_streamer.check_virtual_display_status()
-                            if not status.get("installed"):
-                                print("[*] Secondary display requested: Installing Virtual Display Driver...", flush=True)
-                                screen_streamer.install_virtual_display()
+                            drv = driver_manager.detect_driver_status(deep_audio_probe=False)
+                            if not drv.get("vdd_installed"):
+                                self.prompt_terminal_driver_setup(["vdd"], triggered_by="mobile_display2")
+                                await websocket.send(json.dumps(self.build_driver_status_payload(
+                                    notice="Virtual Display Driver not installed for Display 2. Confirm [Y] in PC terminal or select Display 1 Mirror.",
+                                    triggered_by="screen_start",
+                                )))
                             else:
-                                # Driver already installed -> seamlessly extend without device install animation!
                                 screen_streamer.switch_display_mode("extend")
 
+                        await self.broadcast_feature_state()
                         session = screen_streamer.ScreenStreamSession(
                             websocket=websocket,
                             monitor_index=mon_idx,
@@ -835,24 +1100,30 @@ class TouchServer:
                         if websocket in self.screen_sessions:
                             self.screen_sessions[websocket].stop()
                             del self.screen_sessions[websocket]
+                        if len(self.screen_sessions) == 0:
+                            await self.disable_screen_mode(reason="screen_stop")
 
                     elif msg_type == "screen_touch":
+                        if not self.screen_mode_enabled:
+                            continue
                         screen_streamer.handle_screen_touch(data)
 
                     elif msg_type == "display_switch":
-                        mode = data.get("mode", "extend")
+                        mode = data.get("mode", "internal")
+                        if not self.screen_mode_enabled and mode != "internal":
+                            continue
                         screen_streamer.switch_display_mode(mode)
                         await asyncio.sleep(0.5)
-                        # Re-send updated monitors
-                        monitors = screen_streamer.get_all_monitors()
-                        sd_status = screen_streamer.get_spacedesk_status()
-                        vdd_status = screen_streamer.check_virtual_display_status()
-                        await websocket.send(json.dumps({
-                            "type": "screen_meta",
-                            "monitors": monitors,
-                            "spacedesk": sd_status,
-                            "vdd": vdd_status
-                        }))
+                        if self.screen_mode_enabled:
+                            monitors = screen_streamer.get_all_monitors()
+                            sd_status = screen_streamer.get_spacedesk_status()
+                            vdd_status = screen_streamer.check_virtual_display_status()
+                            await websocket.send(json.dumps({
+                                "type": "screen_meta",
+                                "monitors": monitors,
+                                "spacedesk": sd_status,
+                                "vdd": vdd_status
+                            }))
 
                     elif msg_type == "spacedesk_action":
                         action = data.get("action", "")
@@ -903,76 +1174,150 @@ class TouchServer:
                             "vdd": vdd_status
                         }))
 
-                    # --- AUDIO RELAY & VIRTUAL SPEAKER ENGINE ---
+                    # --- AUDIO RELAY & VIRTUAL SPEAKER ENGINE (STRICT ON-DEMAND GATED) ---
                     elif msg_type == "get_audio_status":
-                        await websocket.send(json.dumps(self.build_audio_status_payload()))
+                        if self.audio_mode_enabled:
+                            self.audio_clients.add(websocket)
+                            await websocket.send(json.dumps(self.build_audio_status_payload(deep_probe=True)))
+                        elif is_panel and data.get("force"):
+                            await websocket.send(json.dumps(self.build_audio_status_payload(deep_probe=True)))
 
                     elif msg_type == "switch_audio_device":
+                        if not self.audio_mode_enabled:
+                            continue
                         target = data.get("target", "virtual")
-                        print(f"[*] Switching Windows sound output device to: {target}", flush=True)
-                        audio_streamer.set_windows_playback_device(target)
-                        await asyncio.sleep(0.2)
+                        if target == "virtual" and not driver_manager._has_virtual_audio_registry_fast():
+                            self.prompt_terminal_driver_setup(["virtual_audio"], triggered_by="mobile_virtual_speaker")
+                            await self.broadcast_driver_status(
+                                notice="Virtual Speaker (VB-CABLE) not installed. Confirm [Y] in PC terminal to install.",
+                                triggered_by="switch_audio_device",
+                            )
+                        else:
+                            print(f"[*] Switching Windows sound output device to: {target}", flush=True)
+                            audio_streamer.set_windows_playback_device(target)
+                            await asyncio.sleep(0.2)
                         await self.broadcast_audio_status()
 
                     elif msg_type == "audio_relay_control":
                         action = str(data.get("action", "")).lower()
                         if action == "start":
-                            self.audio_relay.start()
+                            await self.enable_audio_mode(websocket, source="panel" if is_panel else "mobile")
                         elif action == "stop":
-                            self.audio_relay.stop()
+                            await self.disable_audio_mode(reason="control_stop")
                         elif action == "toggle":
-                            if self.audio_relay.running:
-                                self.audio_relay.stop()
+                            if self.audio_mode_enabled and self.audio_relay.running:
+                                await self.disable_audio_mode(reason="control_toggle")
                             else:
-                                self.audio_relay.start()
-                        elif action == "set_mode":
+                                await self.enable_audio_mode(websocket, source="panel" if is_panel else "mobile")
+                        elif action == "set_mode" and self.audio_mode_enabled:
                             self.audio_relay.set_mode(str(data.get("mode", "auto")))
-                        elif action == "test_chime":
+                            await self.broadcast_audio_status()
+                        elif action == "test_chime" and self.audio_mode_enabled:
                             self.play_test_chime()
-                        elif action == "open_win_flyout":
+                            await self.broadcast_audio_status()
+                        elif action == "open_win_flyout" and self.audio_mode_enabled:
                             audio_streamer.open_windows_audio_flyout()
                         elif action in ("vol_up", "vol_down", "mute"):
                             self.input_handler.trigger_media(action)
-                        await asyncio.sleep(0.1)
-                        await self.broadcast_audio_status()
+
+                    elif msg_type == "request_driver_setup":
+                        req_targets = data.get("targets") or None
+                        st = self.prompt_terminal_driver_setup(req_targets, triggered_by="panel" if is_panel else "mobile")
+                        if not st.get("missing"):
+                            await websocket.send(json.dumps(self.build_driver_status_payload(
+                                notice="All optional drivers are already installed.",
+                                triggered_by="request_driver_setup",
+                            )))
+                        else:
+                            await websocket.send(json.dumps(self.build_driver_status_payload(
+                                notice="PC terminal prompt open — press [Y] in the PC terminal to download & install missing drivers.",
+                                triggered_by="request_driver_setup",
+                            )))
+
+                    elif msg_type == "file_mode_control":
+                        action = str(data.get("action", "")).lower()
+                        src = "panel" if is_panel else "mobile"
+                        if action in ("start", "on", "enable"):
+                            await self.enable_file_mode(websocket, source=src)
+                        elif action in ("stop", "off", "disable"):
+                            await self.disable_file_mode(reason="control_stop")
+                        elif action == "refresh":
+                            self.file_clients.add(websocket)
+                            if not self.file_mode_enabled:
+                                await self.enable_file_mode(websocket, source=src)
+                            else:
+                                await self.broadcast_file_list(force=True)
+                        elif action == "open_folder":
+                            await asyncio.to_thread(file_transfer.open_shared_folder)
+                            await websocket.send(json.dumps(self.build_file_list_payload()))
+                        elif action == "set_dir":
+                            new_dir = str(data.get("path", "")).strip()
+                            if new_dir:
+                                await asyncio.to_thread(file_transfer.set_shared_dir, new_dir)
+                                self._last_file_sig = None
+                                await self.broadcast_feature_state()
+                                if self.file_mode_enabled:
+                                    await self.broadcast_file_list(force=True)
+                                else:
+                                    await websocket.send(json.dumps(self.build_file_list_payload()))
+
+                    elif msg_type == "get_shared_files":
+                        src = "panel" if is_panel else "mobile"
+                        self.file_clients.add(websocket)
+                        if not self.file_mode_enabled:
+                            await self.enable_file_mode(websocket, source=src)
+                        else:
+                            await websocket.send(json.dumps(self.build_file_list_payload()))
 
                     elif msg_type == "get_server_status":
-                        monitors = screen_streamer.get_all_monitors()
+                        deep = bool(data.get("deep", False))
+                        mon_count = len(screen_streamer.get_all_monitors()) if (self.screen_mode_enabled or deep) else 1
                         await websocket.send(json.dumps({
                             "type": "server_status",
                             "clients": len(self.connected_clients),
+                            "screen_on": self.screen_mode_enabled,
+                            "audio_on": self.audio_mode_enabled and self.audio_relay.running,
+                            "file_on": self.file_mode_enabled and self.file_server.running,
+                            "shared_dir": str(file_transfer.get_shared_dir()),
                             "screen_streaming": len(self.screen_sessions) > 0,
                             "screen_sessions": len(self.screen_sessions),
                             "fps": self.current_fps,
                             "quality": self.current_quality,
                             "scale": self.current_scale,
                             "monitor": self.current_monitor,
-                            "monitors": len(monitors),
-                            "audio": self.build_audio_status_payload(),
+                            "monitors": mon_count,
+                            "audio": self.build_audio_status_payload(deep_probe=(self.audio_mode_enabled or deep)),
+                            "file": self.file_server.get_status(),
+                            "drivers": driver_manager.detect_driver_status(deep_audio_probe=self.audio_mode_enabled),
                         }))
 
                     elif msg_type == "screen_stop_all":
-                        self.stop_all_screen_sessions()
-                        if self.monitor_mode_enabled:
-                            self.monitor_mode_enabled = False
-                            screen_streamer.switch_display_mode("internal")
+                        await self.disable_screen_mode(reason="screen_stop_all")
                         await websocket.send(json.dumps({
                             "type": "server_status",
                             "clients": len(self.connected_clients),
+                            "screen_on": False,
+                            "audio_on": self.audio_mode_enabled and self.audio_relay.running,
+                            "file_on": self.file_mode_enabled and self.file_server.running,
+                            "shared_dir": str(file_transfer.get_shared_dir()),
                             "screen_streaming": False,
                             "screen_sessions": 0,
                             "fps": self.current_fps,
                             "quality": self.current_quality,
                             "scale": self.current_scale,
                             "monitor": self.current_monitor,
-                            "monitors": len(screen_streamer.get_all_monitors()),
-                            "audio": self.build_audio_status_payload(),
+                            "monitors": 1,
+                            "audio": self.build_audio_status_payload(deep_probe=self.audio_mode_enabled),
+                            "file": self.file_server.get_status(),
+                            "drivers": driver_manager.detect_driver_status(deep_audio_probe=False),
                         }))
 
                     elif msg_type == "restart_server":
                         print("[*] Server restart requested via WebSocket. Shutting down...", flush=True)
                         os._exit(0)
 
+                except websockets.exceptions.ConnectionClosed:
+                    raise
                 except Exception as ex:
                     print(f"[!] Error processing message '{msg_type}': {ex}", flush=True)
 
@@ -985,36 +1330,46 @@ class TouchServer:
                     del self.screen_sessions[websocket]
                 except Exception:
                     pass
+            self.audio_clients.discard(websocket)
+            self.file_clients.discard(websocket)
             if is_panel:
                 self.panel_clients.discard(websocket)
             else:
                 self.connected_clients.discard(websocket)
-                # Only clean up IP tracking if this websocket is still the active one for that IP
+                # Only clean up IP tracking & reset active feature streams if this websocket is not replaced by same-IP reconnect
                 if self._client_by_ip.get(client_ip) is websocket:
                     del self._client_by_ip[client_ip]
+                    if not self.connected_clients:
+                        was_screen = self.screen_mode_enabled or self.monitor_mode_enabled
+                        await self.disable_screen_mode(reason="client_disconnected")
+                        await self.disable_audio_mode(reason="client_disconnected")
+                        await self.disable_file_mode(reason="client_disconnected")
+                        self.release_gamepad()
+                        if was_screen:
+                            print("\n[*] Device disconnected -> Screen/Display Mode reset to OFF.", flush=True)
+                        print("KernalLink> ", end="", flush=True)
                 print(f"[<<<] Device Disconnected: {client_ip}:{client_address[1]}", flush=True)
-                if not self.connected_clients:
-                    self.release_gamepad()
-                    self.stop_all_screen_sessions()
-                    if self.monitor_mode_enabled:
-                        self.monitor_mode_enabled = False
-                        screen_streamer.switch_display_mode("internal")
-                    print("\n[*] Device disconnected -> Secondary display detached.\n", flush=True)
-                    print("KernalLink> ", end="", flush=True)
 
 
 def get_network_ips():
-    """Detects active IPv4 addresses on this PC, filtering out APIPA/loopback."""
-    ips = []
+    """Detects active IPv4 addresses on this PC, prioritizing real LAN/Wi-Fi adapters over VirtualBox/VPN."""
+    preferred = []
+    secondary = []
     try:
         hostname = socket.gethostname()
         for ip in socket.gethostbyname_ex(hostname)[2]:
             # Ignore loopback (127.) and APIPA auto-configuration (169.254.)
-            if not ip.startswith("127.") and not ip.startswith("169.254."):
-                ips.append(ip)
+            if ip.startswith("127.") or ip.startswith("169.254."):
+                continue
+            # Deprioritize VirtualBox host-only / virtual adapters so real Wi-Fi/hotspot IPs lead
+            if ip.startswith("192.168.56.") or ip.startswith("10.2."):
+                secondary.append(ip)
+            else:
+                preferred.append(ip)
     except Exception:
         pass
 
+    ips = preferred + secondary
     # Ensure 127.0.0.1 is always listed for USB ADB
     ips.append("127.0.0.1")
     return list(dict.fromkeys(ips))
@@ -1040,8 +1395,9 @@ def get_adb_binary():
     return None
 
 
-def check_and_setup_adb():
-    """Attempts to configure adb reverse for zero-config USB Cable connection."""
+def check_and_setup_adb(include_audio_port: bool = False, include_file_port: bool = False):
+    """Attempts to configure adb reverse for zero-config USB Cable connection.
+    Ports 8891 (Audio) and 8892 (File Share) stay omitted until explicitly turned ON."""
     adb_bin = get_adb_binary()
     if not adb_bin:
         return False, "ADB not found"
@@ -1059,14 +1415,53 @@ def check_and_setup_adb():
         if not connected_devices:
             return False, "no_device"
 
-        # Device is connected and authorized: run reverse
+        # Device is connected and authorized: run reverse on control port 8889 only
         rev_res = subprocess.run([adb_bin, "reverse", f"tcp:{PORT}", f"tcp:{PORT}"], capture_output=True, text=True, timeout=6, creationflags=flags)
-        subprocess.run([adb_bin, "reverse", f"tcp:{AUDIO_PORT}", f"tcp:{AUDIO_PORT}"], capture_output=True, text=True, timeout=6, creationflags=flags)
+        if include_audio_port:
+            subprocess.run([adb_bin, "reverse", f"tcp:{AUDIO_PORT}", f"tcp:{AUDIO_PORT}"], capture_output=True, text=True, timeout=6, creationflags=flags)
+        if include_file_port:
+            subprocess.run([adb_bin, "reverse", f"tcp:{FILE_PORT}", f"tcp:{FILE_PORT}"], capture_output=True, text=True, timeout=6, creationflags=flags)
         if rev_res.returncode == 0:
             return True, connected_devices[0]
     except Exception:
         pass
     return False, "no_device"
+
+
+def ensure_audio_adb_reverse(enable: bool = True):
+    """Lazily configures or removes ADB reverse on port 8891 only when Audio Sharing toggles ON/OFF."""
+    adb_bin = get_adb_binary()
+    if not adb_bin:
+        return False
+    flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+    try:
+        args = (
+            [adb_bin, "reverse", f"tcp:{AUDIO_PORT}", f"tcp:{AUDIO_PORT}"]
+            if enable
+            else [adb_bin, "reverse", "--remove", f"tcp:{AUDIO_PORT}"]
+        )
+        res = subprocess.run(args, capture_output=True, text=True, timeout=4, creationflags=flags)
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+def ensure_file_adb_reverse(enable: bool = True):
+    """Lazily configures or removes ADB reverse on port 8892 only when File Share toggles ON/OFF."""
+    adb_bin = get_adb_binary()
+    if not adb_bin:
+        return False
+    flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+    try:
+        args = (
+            [adb_bin, "reverse", f"tcp:{FILE_PORT}", f"tcp:{FILE_PORT}"]
+            if enable
+            else [adb_bin, "reverse", "--remove", f"tcp:{FILE_PORT}"]
+        )
+        res = subprocess.run(args, capture_output=True, text=True, timeout=4, creationflags=flags)
+        return res.returncode == 0
+    except Exception:
+        return False
 
 
 async def run_udp_discovery_beacon(ips):
@@ -1144,7 +1539,7 @@ def force_stop_all():
         subprocess.run(["taskkill", "/f", "/im", "TouchPCServer.exe"], capture_output=True)
         subprocess.run(["taskkill", "/f", "/im", "TouchPCServer_Console.exe"], capture_output=True)
         subprocess.run(["taskkill", "/f", "/im", "TouchPC_Console.exe"], capture_output=True)
-        for port in ("8889", "8890", "8891"):
+        for port in ("8889", "8890", "8891", "8892"):
             res = subprocess.run(f"netstat -aon | findstr :{port}", shell=True, capture_output=True, text=True)
             for l in res.stdout.splitlines():
                 parts = l.strip().split()
@@ -1177,9 +1572,10 @@ def print_console_menu():
     print(" SERVER & DISPLAY CONTROLS:", flush=True)
     print("  [0] Stop Server            -> Gracefully shut down KernalLink", flush=True)
     print("  [1] Force Stop Server      -> Terminate all instances & release ports", flush=True)
-    print("  [2] Enable Monitor Mode    -> Activate Virtual Display (1600x720)", flush=True)
+    print("  [2] Enable Screen Mode     -> Arm External Monitor / Screen Stream Mode", flush=True)
     print("  [3] Uninstall Driver       -> Remove Virtual Display Driver from PC", flush=True)
     print("  [4] Display Settings       -> Open Windows Display Properties", flush=True)
+    print("  [setup] Install Drivers    -> One-[Y] auto download & install optional drivers", flush=True)
     print("\n AUDIO STREAM & VIRTUAL SPEAKER CONTROLS (PHONE + LAPTOP):", flush=True)
     print("  [5] Start Audio Stream     -> Start PC -> Phone audio relay (Port 8891)", flush=True)
     print("  [6] Stop Audio Stream      -> Stop PC -> Phone audio relay", flush=True)
@@ -1187,6 +1583,7 @@ def print_console_menu():
     print("  [8] System Speaker Mode    -> Switch output to Laptop Realtek Speakers", flush=True)
     print("  [9] Win Output Switcher    -> Open Windows Audio Flyout (Win+Ctrl+V)", flush=True)
     print("  [10] Stop Screen Stream    -> Stop active phone screen/display stream", flush=True)
+    print("  [files] / [folder]         -> Enable File Share & open PC Shared Folder", flush=True)
     print("  [g] Open PC Panel GUI      -> Launch KernalLink Visual Control Panel", flush=True)
     print("  [vs] / [spk] / [audio]     -> Quick audio switch or status details", flush=True)
     print("\n LIVE DISPLAY & STREAM CONTROLS (Syncs to Mobile App):", flush=True)
@@ -1198,6 +1595,58 @@ def print_console_menu():
     print("  [h] Help                   -> Re-display this command list", flush=True)
     print("=" * 66, flush=True)
     print("KernalLink> ", end="", flush=True)
+
+
+async def _run_interactive_driver_install(server, loop, targets=None):
+    if server._setup_running:
+        print("\n[*] Driver installer already running...\n", flush=True)
+        return
+    server._setup_running = True
+    try:
+        st = driver_manager.detect_driver_status(deep_audio_probe=False)
+        missing = [k for k in (targets or st.get("missing", [])) if k in st.get("missing", [])]
+        if not missing:
+            print("\n[OK] All optional drivers (Virtual Display, Virtual Speaker, ViGEmBus) are already installed!\n", flush=True)
+            await server.broadcast_driver_status(notice="All optional drivers ready.", triggered_by="terminal")
+            return
+
+        print("\n" + "=" * 66, flush=True)
+        print("           KERNALLINK ONE-CLICK OPTIONAL DRIVER SETUP", flush=True)
+        print("=" * 66, flush=True)
+        print(driver_manager.format_driver_checklist(st), flush=True)
+        print("\n Download & install missing required drivers now? [Y/n]: ", end="", flush=True)
+        ans = (await loop.run_in_executor(None, sys.stdin.readline)).strip().lower()
+        if ans not in ("y", "yes"):
+            print("[*] Skipped optional driver install. Core features remain active.\n", flush=True)
+            return
+
+        print("\n[*] Starting automated download & installation...", flush=True)
+        res = await asyncio.to_thread(driver_manager.install_drivers_bundle, missing, lambda m: print(m, flush=True))
+        if res.get("installed"):
+            server.get_or_create_gamepad(silent_if_missing=True)
+
+        if res.get("reboot_required"):
+            print("\n" + "!" * 66, flush=True)
+            print("  [IMPORTANT] WINDOWS RESTART REQUIRED!", flush=True)
+            print("  New kernel drivers (Virtual Audio / Display) need a PC reboot", flush=True)
+            print("  before Windows can activate them.", flush=True)
+            print("!" * 66, flush=True)
+            await server.broadcast_driver_status(
+                notice="Drivers installed! RESTART YOUR PC to activate the new drivers.",
+                triggered_by="terminal_setup",
+            )
+            print(" Restart Windows PC now? [y/N]: ", end="", flush=True)
+            rb = (await loop.run_in_executor(None, sys.stdin.readline)).strip().lower()
+            if rb in ("y", "yes"):
+                print("[*] Scheduling Windows restart in 5 seconds...", flush=True)
+                subprocess.run(["shutdown", "/r", "/t", "5"], creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0)
+        else:
+            print(f"\n[OK] {res.get('message', 'Drivers ready!')}\n", flush=True)
+            await server.broadcast_driver_status(notice="Optional drivers installed and ready!", triggered_by="terminal_setup")
+    finally:
+        server._setup_running = False
+        server.awaiting_setup_confirm = False
+        server.pending_setup_targets = []
 
 
 async def run_interactive_console(server):
@@ -1215,51 +1664,82 @@ async def run_interactive_console(server):
 
             cmd = line.strip().lower()
             if not cmd:
+                if server.awaiting_setup_confirm:
+                    server.awaiting_setup_confirm = False
+                    server.pending_setup_targets = []
+                print("KernalLink> ", end="", flush=True)
+                continue
+
+            if server.awaiting_setup_confirm and cmd in ("y", "yes", "n", "no"):
+                targets = list(server.pending_setup_targets)
+                server.awaiting_setup_confirm = False
+                server.pending_setup_targets = []
+                if cmd in ("y", "yes"):
+                    server._setup_running = True
+                    try:
+                        print("\n[*] Starting automated download & installation...", flush=True)
+                        res = await asyncio.to_thread(
+                            driver_manager.install_drivers_bundle,
+                            targets or None,
+                            lambda m: print(m, flush=True),
+                        )
+                        server.get_or_create_gamepad(silent_if_missing=True)
+                        if res.get("reboot_required"):
+                            print("\n" + "!" * 66, flush=True)
+                            print("  [IMPORTANT] WINDOWS RESTART REQUIRED!", flush=True)
+                            print("  Restart your PC to activate newly installed kernel drivers.", flush=True)
+                            print("!" * 66, flush=True)
+                            await server.broadcast_driver_status(
+                                notice="Drivers installed! RESTART YOUR PC to activate the new drivers.",
+                                triggered_by="terminal_setup",
+                            )
+                            print(" Restart Windows PC now? [y/N]: ", end="", flush=True)
+                            rb = (await loop.run_in_executor(None, sys.stdin.readline)).strip().lower()
+                            if rb in ("y", "yes"):
+                                subprocess.run(["shutdown", "/r", "/t", "5"], creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0)
+                        else:
+                            print(f"\n[OK] {res.get('message', 'Drivers ready!')}\n", flush=True)
+                            await server.broadcast_driver_status(notice="Optional drivers installed and ready!", triggered_by="terminal_setup")
+                    finally:
+                        server._setup_running = False
+                else:
+                    print("[*] Optional driver install skipped.\n", flush=True)
+                print("KernalLink> ", end="", flush=True)
+                continue
+
+            if cmd in ("setup", "install", "drivers"):
+                await _run_interactive_driver_install(server, loop)
                 print("KernalLink> ", end="", flush=True)
                 continue
 
             if cmd == "0":
                 print("\n[*] Stopping KernalLink Server...", flush=True)
-                server.stop_all_screen_sessions()
-                server.audio_relay.stop()
-                if server.monitor_mode_enabled:
-                    server.monitor_mode_enabled = False
-                    screen_streamer.switch_display_mode("internal")
+                await server.disable_screen_mode(reason="server_stop")
+                await server.disable_audio_mode(reason="server_stop")
+                await server.disable_file_mode(reason="server_stop")
                 server.release_gamepad()
                 print("[OK] KernalLink server stopped. Goodbye!\n", flush=True)
                 os._exit(0)
 
             elif cmd == "1":
                 print("\n[!] Force stopping KernalLink...", flush=True)
-                server.stop_all_screen_sessions()
-                server.audio_relay.stop()
-                if server.monitor_mode_enabled:
-                    server.monitor_mode_enabled = False
-                    screen_streamer.switch_display_mode("internal")
+                await server.disable_screen_mode(reason="force_stop")
+                await server.disable_audio_mode(reason="force_stop")
+                await server.disable_file_mode(reason="force_stop")
                 server.release_gamepad()
                 force_stop_all()
                 os._exit(0)
 
             elif cmd == "2":
-                server.monitor_mode_enabled = True
-                if screen_streamer.is_driver_installed():
-                    print("\n[*] Activating Monitor Mode (Virtual Display Driver already installed)...", flush=True)
-                    screen_streamer.switch_display_mode("extend")
-                    print("[OK] Monitor Mode Active! Windows switched to Extended Desktop (1600x720).\n", flush=True)
-                else:
-                    print("\n[*] Activating Monitor Mode: Installing Virtual Display Driver...", flush=True)
-                    success = screen_streamer.install_virtual_display()
-                    if success:
-                        print("[OK] Monitor Mode Active! Virtual Display Driver installed (1600x720).\n", flush=True)
-                    else:
-                        print("[!] Note: If a Windows prompt appeared, click 'Yes' to complete activation.\n", flush=True)
+                await server.enable_screen_mode(source="pc")
+                print("\n[OK] Screen / Monitor Mode ON! Mobile External Monitor synced.\n", flush=True)
                 print("KernalLink> ", end="", flush=True)
 
             elif cmd == "3":
                 print("\n[*] Uninstalling Virtual Display Driver from PC...", flush=True)
-                server.stop_all_screen_sessions()
-                server.monitor_mode_enabled = False
+                await server.disable_screen_mode(reason="uninstall_vdd")
                 screen_streamer.remove_virtual_display()
+                await server.broadcast_driver_status(notice="Virtual Display Driver removed.", triggered_by="pc")
                 print("[OK] Virtual Display Driver completely uninstalled & PC monitor restored to primary display.\n", flush=True)
                 print("KernalLink> ", end="", flush=True)
 
@@ -1270,18 +1750,18 @@ async def run_interactive_console(server):
 
             # --- AUDIO STREAMING & OUTPUT CONTROLS ---
             elif cmd in ("5", "a start", "audio start", "start audio"):
-                ok = server.audio_relay.start()
-                await server.broadcast_audio_status()
+                ok = await server.enable_audio_mode(source="pc")
                 print(f"\n[{'OK' if ok else '!'}] Audio Stream {'STARTED (Port 8891)' if ok else 'could not start (check PyAudioWPatch)'}.\n", flush=True)
                 print("KernalLink> ", end="", flush=True)
 
             elif cmd in ("6", "a stop", "audio stop", "stop audio"):
-                server.audio_relay.stop()
-                await server.broadcast_audio_status()
+                await server.disable_audio_mode(reason="pc_stop")
                 print("\n[OK] Audio Stream STOPPED.\n", flush=True)
                 print("KernalLink> ", end="", flush=True)
 
             elif cmd in ("7", "vs", "audio vs", "audio virtual", "phone audio"):
+                if not server.audio_mode_enabled:
+                    await server.enable_audio_mode(source="pc")
                 audio_streamer.set_windows_playback_device("virtual")
                 await asyncio.sleep(0.2)
                 await server.broadcast_audio_status()
@@ -1289,6 +1769,8 @@ async def run_interactive_console(server):
                 print("KernalLink> ", end="", flush=True)
 
             elif cmd in ("8", "spk", "audio spk", "audio laptop", "laptop audio", "pc audio"):
+                if not server.audio_mode_enabled:
+                    await server.enable_audio_mode(source="pc")
                 audio_streamer.set_windows_playback_device("speakers")
                 await asyncio.sleep(0.2)
                 await server.broadcast_audio_status()
@@ -1301,11 +1783,25 @@ async def run_interactive_console(server):
                 print("KernalLink> ", end="", flush=True)
 
             elif cmd in ("10", "stopscreen", "screen stop"):
-                server.stop_all_screen_sessions()
-                if server.monitor_mode_enabled:
-                    server.monitor_mode_enabled = False
-                    screen_streamer.switch_display_mode("internal")
-                print("\n[OK] Stopped active screen/display streams.\n", flush=True)
+                await server.disable_screen_mode(reason="pc_stop")
+                print("\n[OK] Stopped Screen/Display Mode (both sides reset to OFF).\n", flush=True)
+                print("KernalLink> ", end="", flush=True)
+
+            elif cmd in ("files", "folder", "share"):
+                await server.enable_file_mode(source="pc")
+                shared_dir, items = await asyncio.to_thread(file_transfer.list_shared_files)
+                await asyncio.to_thread(file_transfer.open_shared_folder, shared_dir)
+                print(f"\n[OK] File Share ON (Port {FILE_PORT}): {shared_dir}", flush=True)
+                print(f"     {len(items)} item(s) currently in shared folder.", flush=True)
+                for item in items[:15]:
+                    mb = item["size"] / (1024 * 1024)
+                    print(f"       - {item['name']} ({mb:.2f} MB)", flush=True)
+                print("", flush=True)
+                print("KernalLink> ", end="", flush=True)
+
+            elif cmd in ("files stop", "share stop"):
+                await server.disable_file_mode(reason="pc_stop")
+                print("\n[OK] File Share STOPPED.\n", flush=True)
                 print("KernalLink> ", end="", flush=True)
 
             elif cmd in ("g", "gui", "panel", "ui"):
@@ -1477,20 +1973,39 @@ def _start_tray_icon(server):
         return img
 
     def _on_start_audio(icon, item):
-        server.audio_relay.start()
-        server._on_external_audio_change()
+        if server._loop and not server._loop.is_closed():
+            asyncio.run_coroutine_threadsafe(server.enable_audio_mode(source="tray"), server._loop)
 
     def _on_stop_audio(icon, item):
-        server.audio_relay.stop()
-        server._on_external_audio_change()
+        if server._loop and not server._loop.is_closed():
+            asyncio.run_coroutine_threadsafe(server.disable_audio_mode(reason="tray_stop"), server._loop)
+
+    def _on_start_screen(icon, item):
+        if server._loop and not server._loop.is_closed():
+            asyncio.run_coroutine_threadsafe(server.enable_screen_mode(source="tray"), server._loop)
+
+    def _on_stop_screen(icon, item):
+        if server._loop and not server._loop.is_closed():
+            asyncio.run_coroutine_threadsafe(server.disable_screen_mode(reason="tray_stop"), server._loop)
+
+    def _on_open_shared_folder(icon, item):
+        if server._loop and not server._loop.is_closed():
+            asyncio.run_coroutine_threadsafe(server.enable_file_mode(source="tray"), server._loop)
+        threading.Thread(target=file_transfer.open_shared_folder, daemon=True).start()
+
+    def _on_stop_file_share(icon, item):
+        if server._loop and not server._loop.is_closed():
+            asyncio.run_coroutine_threadsafe(server.disable_file_mode(reason="tray_stop"), server._loop)
 
     def _on_virt(icon, item):
-        audio_streamer.set_windows_playback_device("virtual")
-        server._on_external_audio_change()
+        if server.audio_mode_enabled:
+            audio_streamer.set_windows_playback_device("virtual")
+            server._on_external_audio_change()
 
     def _on_spk(icon, item):
-        audio_streamer.set_windows_playback_device("speakers")
-        server._on_external_audio_change()
+        if server.audio_mode_enabled:
+            audio_streamer.set_windows_playback_device("speakers")
+            server._on_external_audio_change()
 
     def _on_win_flyout(icon, item):
         audio_streamer.open_windows_audio_flyout()
@@ -1507,10 +2022,26 @@ def _start_tray_icon(server):
         server.audio_relay.stop()
         os._exit(0)
 
+    def _on_disable_and_quit(icon, item):
+        try:
+            icon.stop()
+        except Exception:
+            pass
+        service_persistence.disable_autostart()
+        server.stop_all_screen_sessions()
+        server.audio_relay.stop()
+        os._exit(0)
+
     def _run():
         try:
             menu = pystray.Menu(
                 pystray.MenuItem("Open KernalLink Control Panel", _on_panel, default=True),
+                pystray.Menu.SEPARATOR,
+                pystray.MenuItem("Enable External Monitor Mode", _on_start_screen),
+                pystray.MenuItem("Disable External Monitor Mode", _on_stop_screen),
+                pystray.Menu.SEPARATOR,
+                pystray.MenuItem("Open Shared Folder (Enable File Share)", _on_open_shared_folder),
+                pystray.MenuItem("Stop File Share Server", _on_stop_file_share),
                 pystray.Menu.SEPARATOR,
                 pystray.MenuItem("Start Audio Stream (Port 8891)", _on_start_audio),
                 pystray.MenuItem("Stop Audio Stream", _on_stop_audio),
@@ -1519,7 +2050,8 @@ def _start_tray_icon(server):
                 pystray.MenuItem("Output: System Laptop Speakers", _on_spk),
                 pystray.MenuItem("Open Win Audio Switcher (Win+Ctrl+V)", _on_win_flyout),
                 pystray.Menu.SEPARATOR,
-                pystray.MenuItem("Exit Server", _on_quit),
+                pystray.MenuItem("Stop Server (Auto-Starts on Reboot)", _on_quit),
+                pystray.MenuItem("Stop & Disable Auto-Start", _on_disable_and_quit),
             )
             icon = pystray.Icon("KernalLink", _create_icon_image(), "KernalLink PC Server", menu)
             icon.run()
@@ -1534,6 +2066,12 @@ async def main():
     # Suppress verbose websockets protocol tracebacks from empty health-check probes
     logging.getLogger("websockets.server").setLevel(logging.CRITICAL)
 
+    # Register Windows startup persistence unless explicitly opted out
+    if "--disable-autostart" in sys.argv:
+        service_persistence.disable_autostart()
+    elif "--no-autostart" not in sys.argv:
+        service_persistence.enable_autostart()
+
     server = TouchServer()
     server._loop = asyncio.get_running_loop()
     ips = get_network_ips()
@@ -1542,7 +2080,7 @@ async def main():
     print("=" * 66, flush=True)
     print("                 KERNALLINK MASTER SERVER (Windows)", flush=True)
     print("=" * 66, flush=True)
-    print(f"Status: Listening on port {PORT} (TCP), {AUDIO_PORT} (Audio), 8890 (UDP Discovery)", flush=True)
+    print(f"Status: Listening on port {PORT} (TCP), {AUDIO_PORT} (Audio), {FILE_PORT} (Files on-demand), 8890 (UDP Discovery)", flush=True)
     print("\n--- AVAILABLE CONNECTION ADDRESSES ---", flush=True)
 
     for ip in ips:
@@ -1554,7 +2092,7 @@ async def main():
             print(f" -> Wi-Fi / LAN Network:     {ip}:{PORT}", flush=True)
 
     if adb_ok:
-        print(f"\n[OK] USB Phone Detected ({adb_info})! ADB Reverse ACTIVE (Ports {PORT} & {AUDIO_PORT})!", flush=True)
+        print(f"\n[OK] USB Phone Detected ({adb_info})! ADB Reverse ACTIVE (Port {PORT})!", flush=True)
         print(f"     --> On your mobile app, select: USB Cable (127.0.0.1:{PORT})", flush=True)
     elif adb_info == "unauthorized":
         print("\n[!] USB Phone detected, but status is UNAUTHORIZED!", flush=True)
@@ -1564,15 +2102,17 @@ async def main():
         print("    for instant zero-latency (<1ms) connection without Wi-Fi router.", flush=True)
 
     print("=" * 66, flush=True)
-    # Audio Relay Engine (Strictly On-Demand: Dormant until explicitly requested by app or console)
-    try:
-        aud_info = audio_streamer.get_audio_devices_info()
-        print(f"[+] Audio Relay Engine Ready (On-Demand Mode on port {AUDIO_PORT})", flush=True)
-        print(f"    -> Active Windows Output: {aud_info.get('default_device', 'Unknown')}", flush=True)
-        print(f"    -> Virtual Speaker Ready: {'YES (Win+Ctrl+V -> KernalLink Virtual Speaker)' if aud_info.get('virtual_available') else 'NO (Using System Loopback Fallback)'}", flush=True)
-        print("    -> Status: DORMANT (Will only start when activated from Mobile App or Console)", flush=True)
-    except Exception as e:
-        print(f"[!] Warning: Audio device probe note: {e}", flush=True)
+    # Strict On-Demand Isolation: zero PortAudio/display probes on startup
+    drv = driver_manager.detect_driver_status(deep_audio_probe=False)
+    print("[+] Screen, Audio & File Share Modes: OFF (DORMANT — zero streams until turned ON from Phone or PC)", flush=True)
+    print(f"    -> Shared Folder Ready: {file_transfer.get_shared_dir()}", flush=True)
+    print(f"    -> Core Control Ready: Mouse, Keyboard, Media, Volume, Brightness, Power, Display 1", flush=True)
+    if drv.get("missing"):
+        print(f"    -> Optional Drivers Missing: {', '.join(drv['missing'])} (type 'setup' to install in 1 step)", flush=True)
+    else:
+        print("    -> Optional Drivers Ready: Display 2 (VDD), Virtual Speaker, Xbox ViGEmBus", flush=True)
+    if drv.get("reboot_pending"):
+        print("    [!] Note: Windows Restart Pending to finish activating installed driver(s).", flush=True)
     print("Ready and waiting for mobile app connection...\n", flush=True)
 
     # Start Windows system tray quick controls
@@ -1581,15 +2121,19 @@ async def main():
     # Start UDP discovery beacon in background
     asyncio.create_task(run_udp_discovery_beacon(ips))
 
-    # Stateful ADB Watchdog: monitors USB connection changes in background thread
+    # Stateful ADB Watchdog: monitors USB connection changes in background thread (port 8889 only unless audio ON)
     last_adb_state = adb_ok
     async def adb_watchdog():
         nonlocal last_adb_state
         while True:
             try:
-                ok, info = await asyncio.to_thread(check_and_setup_adb)
+                ok, info = await asyncio.to_thread(
+                    check_and_setup_adb,
+                    server.audio_mode_enabled,
+                    server.file_mode_enabled,
+                )
                 if ok and not last_adb_state:
-                    print(f"\n[OK] USB Phone Plugged In ({info})! ADB Reverse ACTIVE (Ports {PORT} & {AUDIO_PORT})!", flush=True)
+                    print(f"\n[OK] USB Phone Plugged In ({info})! ADB Reverse ACTIVE (Port {PORT})!", flush=True)
                     print(f"     --> Connect mobile app via: 127.0.0.1:{PORT}\n", flush=True)
                     last_adb_state = True
                 elif not ok and last_adb_state:
@@ -1601,8 +2145,8 @@ async def main():
 
     asyncio.create_task(adb_watchdog())
 
-    # Start Interactive Console
-    if sys.stdin is not None:
+    # Start Interactive Console (skipped in silent background service mode)
+    if not IS_BACKGROUND_MODE and sys.stdin is not None:
         asyncio.create_task(run_interactive_console(server))
 
     try:
@@ -1610,6 +2154,9 @@ async def main():
             await asyncio.Future()  # Run forever
     except OSError as e:
         if "10048" in str(e) or "already in use" in str(e).lower():
+            if IS_BACKGROUND_MODE or sys.stdin is None:
+                print(f"[*] Port {PORT} is already active — KernalLink background service is running.", flush=True)
+                sys.exit(0)
             print("\n" + "=" * 66, flush=True)
             print(f"[!] PORT {PORT} IS ALREADY IN USE!", flush=True)
             print("    KernalLink is ALREADY RUNNING in the background on this PC.", flush=True)
@@ -1622,9 +2169,9 @@ async def main():
                 choice = input("Enter choice (1 or Enter): ").strip()
                 if choice == "1":
                     import subprocess
-                    print("[*] Terminating stale processes on ports 8889 / 8890 / 8891...", flush=True)
+                    print("[*] Terminating stale processes on ports 8889 / 8890 / 8891 / 8892...", flush=True)
                     subprocess.run('taskkill /f /im KernalLink.exe >nul 2>&1', shell=True)
-                    subprocess.run('powershell -Command "Get-NetTCPConnection -LocalPort 8889,8890,8891 -ErrorAction SilentlyContinue | ForEach-Object { Stop-Process -Id $_.OwningProcess -Force -ErrorAction SilentlyContinue }"', shell=True)
+                    subprocess.run('powershell -Command "Get-NetTCPConnection -LocalPort 8889,8890,8891,8892 -ErrorAction SilentlyContinue | ForEach-Object { Stop-Process -Id $_.OwningProcess -Force -ErrorAction SilentlyContinue }"', shell=True)
                     time.sleep(1.2)
                     print("[OK] Restarting server...\n", flush=True)
                     asyncio.run(main())
@@ -1643,6 +2190,33 @@ if __name__ == "__main__":
         import pc_console
         pc_console.main()
         sys.exit(0)
+    if "--install-autostart" in sys.argv:
+        ok, info = service_persistence.enable_autostart()
+        print(f"[{'OK' if ok else 'ERR'}] Auto-start: {info}", flush=True)
+        sys.exit(0 if ok else 1)
+    if "--disable-autostart" in sys.argv:
+        ok, info = service_persistence.disable_autostart()
+        print(f"[{'OK' if ok else 'ERR'}] Auto-start disabled: {info}", flush=True)
+        sys.exit(0 if ok else 1)
+    if "--daemon" in sys.argv and not IS_BACKGROUND_MODE:
+        service_persistence.enable_autostart()
+        launched = service_persistence.launch_detached_server()
+        sys.exit(0 if launched else 1)
+    if "--setup" in sys.argv:
+        st = driver_manager.detect_driver_status(deep_audio_probe=False)
+        print("=" * 66, flush=True)
+        print("           KERNALLINK ONE-CLICK OPTIONAL DRIVER SETUP", flush=True)
+        print("=" * 66, flush=True)
+        print(driver_manager.format_driver_checklist(st), flush=True)
+        missing = st.get("missing", [])
+        if missing:
+            ans = input("\n Download & install missing required drivers now? [Y/n]: ").strip().lower()
+            if ans in ("y", "yes"):
+                res = driver_manager.install_drivers_bundle(missing, lambda m: print(m, flush=True))
+                print(f"\n[{'!' if res.get('reboot_required') else 'OK'}] {res.get('message')}", flush=True)
+        else:
+            print("\n[OK] All optional drivers are already installed!", flush=True)
+        sys.exit(0)
     try:
         asyncio.run(main())
     except KeyboardInterrupt:
@@ -1653,9 +2227,10 @@ if __name__ == "__main__":
         print(f"[ERROR] Server stopped with error: {e}", flush=True)
         traceback.print_exc()
         print("=" * 66, flush=True)
-        print("\nPress Enter to exit...", flush=True)
-        try:
-            input()
-        except Exception:
-            time.sleep(5)
+        if not IS_BACKGROUND_MODE and sys.stdin is not None:
+            print("\nPress Enter to exit...", flush=True)
+            try:
+                input()
+            except Exception:
+                time.sleep(5)
 
