@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 import 'package:web_socket_channel/status.dart' as status;
+import 'clipboard_sync_service.dart';
 
 enum ConnectionStateEnum { disconnected, connecting, connected }
 
@@ -46,6 +47,7 @@ class ConnectionService extends ChangeNotifier {
   double sensitivity = 1.0;
   double deadzone = 0.08;
   bool autoConnect = true;
+  bool clipboardSyncEnabled = true;
   bool _userPausedAutoConnect = false;
   bool get userPausedAutoConnect => _userPausedAutoConnect;
   bool _isAutoConnecting = false;
@@ -114,6 +116,11 @@ class ConnectionService extends ChangeNotifier {
       sensitivity = prefs.getDouble('sensitivity') ?? 1.0;
       deadzone = prefs.getDouble('deadzone') ?? 0.08;
       autoConnect = prefs.getBool('auto_connect') ?? true;
+      clipboardSyncEnabled = prefs.getBool('clipboard_sync_enabled') ?? true;
+      final clip = ClipboardSyncService();
+      clip.onSendClipboardToPc = sendClipboardUpdate;
+      clip.isConnectedCheck = () => isConnected;
+      clip.setEnabled(clipboardSyncEnabled);
       final savedMacs = prefs.getStringList('saved_macs');
       if (savedMacs != null && savedMacs.isNotEmpty) {
         _pcMacAddresses = savedMacs;
@@ -299,6 +306,7 @@ class ConnectionService extends ChangeNotifier {
     _userPausedAutoConnect = false;
     if (isConnected) {
       requestPcTelemetry();
+      ClipboardSyncService().onAppResumed();
       return;
     }
     ensureConnected();
@@ -372,6 +380,7 @@ class ConnectionService extends ChangeNotifier {
       await prefs.setDouble('sensitivity', sensitivity);
       await prefs.setDouble('deadzone', deadzone);
       await prefs.setBool('auto_connect', autoConnect);
+      await prefs.setBool('clipboard_sync_enabled', clipboardSyncEnabled);
       if (_pcMacAddresses.isNotEmpty) {
         await prefs.setString('saved_mac', _pcMacAddresses.first);
         await prefs.setStringList('saved_macs', _pcMacAddresses);
@@ -486,6 +495,7 @@ class ConnectionService extends ChangeNotifier {
   final ValueNotifier<Map<String, dynamic>> driverStatusNotifier = ValueNotifier<Map<String, dynamic>>({});
   final ValueNotifier<List<Map<String, dynamic>>> fileListNotifier = ValueNotifier<List<Map<String, dynamic>>>([]);
   final ValueNotifier<String> sharedDirNotifier = ValueNotifier<String>('');
+  final ValueNotifier<String> remoteClipboardNotifier = ValueNotifier<String>('');
 
   bool _isMonitorModeEnabled = false;
   bool get isMonitorModeEnabled => _isMonitorModeEnabled;
@@ -497,6 +507,8 @@ class ConnectionService extends ChangeNotifier {
   bool get isFileModeEnabled => _isFileModeEnabled;
   bool _pcFileModeEnabled = false;
   bool get pcFileModeEnabled => _pcFileModeEnabled;
+  bool _pcClipboardSyncEnabled = true;
+  bool get pcClipboardSyncEnabled => _pcClipboardSyncEnabled;
   Map<String, dynamic> get driverStatus => driverStatusNotifier.value;
 
   bool _isScreenStreaming = false;
@@ -621,6 +633,9 @@ class ConnectionService extends ChangeNotifier {
           _pcScreenModeEnabled = data['screen_on'] == true;
           _pcAudioModeEnabled = data['audio_on'] == true;
           _pcFileModeEnabled = data['file_on'] == true;
+          if (data['clipboard_on'] is bool) {
+            _pcClipboardSyncEnabled = data['clipboard_on'] as bool;
+          }
           if (data['shared_dir'] is String) {
             sharedDirNotifier.value = data['shared_dir'] as String;
           }
@@ -632,6 +647,16 @@ class ConnectionService extends ChangeNotifier {
             _isMonitorModeEnabled = true;
           }
           notifyListeners();
+        } else if (type == 'clipboard_update') {
+          final text = data['text']?.toString() ?? '';
+          if (text.isNotEmpty && clipboardSyncEnabled) {
+            remoteClipboardNotifier.value = text;
+            final clip = ClipboardSyncService();
+            clip.onSendClipboardToPc = sendClipboardUpdate;
+            clip.isConnectedCheck = () => isConnected;
+            unawaited(clip.handleRemoteClipboardUpdate(text));
+            notifyListeners();
+          }
         } else if (type == 'file_list') {
           if (data['shared_dir'] is String) {
             sharedDirNotifier.value = data['shared_dir'] as String;
@@ -651,6 +676,14 @@ class ConnectionService extends ChangeNotifier {
           driverStatusNotifier.value = Map<String, dynamic>.from(data);
           notifyListeners();
         } else if (type == 'handshake_ack') {
+          final clip = ClipboardSyncService();
+          clip.onSendClipboardToPc = sendClipboardUpdate;
+          clip.isConnectedCheck = () => isConnected;
+          if (clipboardSyncEnabled) {
+            clip.onConnected();
+          } else {
+            sendPacket({'type': 'clipboard_sync_control', 'action': 'stop'});
+          }
           if (_isPcSleeping) {
             _isPcSleeping = false;
             notifyListeners();
@@ -959,6 +992,40 @@ class ConnectionService extends ChangeNotifier {
   void setPcSharedDir(String path) {
     if (path.trim().isEmpty) return;
     sendPacket({'type': 'file_mode_control', 'action': 'set_dir', 'path': path.trim()});
+  }
+
+  // --- TWO-WAY CLIPBOARD SYNC (PHONE <-> PC) ---
+
+  void sendClipboardUpdate(String text) {
+    if (!clipboardSyncEnabled || text.isEmpty) return;
+    sendPacket({
+      'type': 'clipboard_update',
+      'text': text,
+    });
+  }
+
+  void requestPcClipboard() {
+    if (!clipboardSyncEnabled) return;
+    sendPacket({'type': 'clipboard_get'});
+  }
+
+  void setClipboardSyncEnabled(bool enabled) {
+    clipboardSyncEnabled = enabled;
+    final clip = ClipboardSyncService();
+    clip.onSendClipboardToPc = sendClipboardUpdate;
+    clip.isConnectedCheck = () => isConnected;
+    clip.setEnabled(enabled);
+    if (isConnected) {
+      sendPacket({
+        'type': 'clipboard_sync_control',
+        'action': enabled ? 'start' : 'stop',
+      });
+      if (enabled) {
+        clip.onConnected();
+      }
+    }
+    saveSettings();
+    notifyListeners();
   }
 
   void requestDriverSetup({List<String>? targets}) {

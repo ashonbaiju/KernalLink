@@ -32,6 +32,7 @@ class MainActivity : FlutterActivity() {
     private var focusRequest: AudioFocusRequest? = null
     private var truckBridge: TruckHardwareBridge? = null
     private var fileBridge: FileTransferBridge? = null
+    private var clipboardBridge: ClipboardBridge? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -39,6 +40,9 @@ class MainActivity : FlutterActivity() {
             it.register(flutterEngine.dartExecutor.binaryMessenger)
         }
         fileBridge = FileTransferBridge(this).also {
+            it.register(flutterEngine.dartExecutor.binaryMessenger)
+        }
+        clipboardBridge = ClipboardBridge(this).also {
             it.register(flutterEngine.dartExecutor.binaryMessenger)
         }
 
@@ -301,6 +305,11 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        clipboardBridge?.onWindowFocusChanged(hasFocus)
+    }
+
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         if (fileBridge?.onActivityResult(requestCode, resultCode, data) == true) {
             return
@@ -309,6 +318,8 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        clipboardBridge?.release()
+        clipboardBridge = null
         fileBridge?.release()
         fileBridge = null
         truckBridge?.release()

@@ -516,6 +516,33 @@ class TouchPCConsole(ctk.CTk):
             command=self._change_shared_folder,
         ).pack(side="left", fill="x", expand=True, padx=(4, 0))
 
+        # 1.85 Two-Way Clipboard Sync Strip
+        card_clip = ctk.CTkFrame(container, fg_color="#181B29", corner_radius=12)
+        card_clip.pack(fill="x", pady=(0, 12), padx=4)
+
+        clip_row = ctk.CTkFrame(card_clip, fg_color="transparent")
+        clip_row.pack(fill="x", padx=16, pady=10)
+
+        self.lbl_clip_status = ctk.CTkLabel(
+            clip_row,
+            text="TWO-WAY CLIPBOARD SYNC (PHONE <-> PC): ACTIVE WHEN CONNECTED",
+            font=ctk.CTkFont(size=11, weight="bold"),
+            text_color="#10B981",
+        )
+        self.lbl_clip_status.pack(side="left")
+
+        self.btn_clip_toggle = ctk.CTkButton(
+            clip_row,
+            text="PAUSE CLIPBOARD SYNC",
+            width=180,
+            height=30,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            fg_color="#334155",
+            hover_color="#475569",
+            command=self._toggle_clipboard_sync,
+        )
+        self.btn_clip_toggle.pack(side="right")
+
         # 2. Server Live Activity & Log Box
         card_logs = ctk.CTkFrame(container, fg_color="#181B29", corner_radius=12)
         card_logs.pack(fill="both", expand=True, padx=4, pady=6)
@@ -1216,6 +1243,8 @@ class TouchPCConsole(ctk.CTk):
                                 self._live_server_status["screen_on"] = msg.get("screen_on", False)
                                 self._live_server_status["audio_on"] = msg.get("audio_on", False)
                                 self._live_server_status["file_on"] = msg.get("file_on", False)
+                                if "clipboard_on" in msg:
+                                    self._live_server_status["clipboard_on"] = msg.get("clipboard_on", True)
                                 if msg.get("shared_dir"):
                                     self._live_server_status["shared_dir"] = msg.get("shared_dir")
                                 if not msg.get("audio_on", False):
@@ -1523,9 +1552,31 @@ class TouchPCConsole(ctk.CTk):
         self.log_textbox.insert("end", f"[OK] Shared Folder updated: {chosen}\n")
         self._update_file_status()
 
+    def _toggle_clipboard_sync(self):
+        cur = bool(self._live_server_status.get("clipboard_on", True))
+        next_state = not cur
+        if self._send_ws_cmd({"type": "clipboard_sync_control", "action": "start" if next_state else "stop"}):
+            self._live_server_status["clipboard_on"] = next_state
+            self.log_textbox.insert("end", f"[*] Two-Way Clipboard Sync {'ENABLED' if next_state else 'PAUSED'}.\n")
+            self._update_file_status()
+
     def _update_file_status(self):
         try:
             file_on = bool(self._live_server_status.get("file_on", False))
+            clip_on = bool(self._live_server_status.get("clipboard_on", True))
+            if hasattr(self, "lbl_clip_status"):
+                self.lbl_clip_status.configure(
+                    text=(
+                        "TWO-WAY CLIPBOARD SYNC (PHONE <-> PC): ACTIVE WHEN CONNECTED"
+                        if clip_on
+                        else "TWO-WAY CLIPBOARD SYNC (PHONE <-> PC): PAUSED"
+                    ),
+                    text_color="#10B981" if clip_on else "#F87171",
+                )
+            if hasattr(self, "btn_clip_toggle"):
+                self.btn_clip_toggle.configure(
+                    text="PAUSE CLIPBOARD SYNC" if clip_on else "ENABLE CLIPBOARD SYNC"
+                )
             st = self._live_file_status if isinstance(self._live_file_status, dict) else {}
             running = bool(st.get("running", file_on))
             shared_dir = st.get("shared_dir") or self._live_server_status.get("shared_dir")

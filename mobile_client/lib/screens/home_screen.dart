@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../services/connection_service.dart';
 import '../services/audio_service.dart';
+import '../services/clipboard_sync_service.dart';
 import '../widgets/neumorphic.dart';
 import 'audio_controller_screen.dart';
 import 'car_racing_screen.dart';
@@ -23,6 +24,7 @@ class HomeScreen extends StatefulWidget {
 class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
   final ConnectionService _conn = ConnectionService();
   final AudioRelayService _audio = AudioRelayService();
+  final ClipboardSyncService _clip = ClipboardSyncService();
 
   // Directly load Menu tab (0) on startup without any blocking Connect screen
   // 0 = Menu (Left), 1 = Settings (Right); Center button = Quick Connect / Refresh
@@ -66,6 +68,8 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
     _manualIpCtrl = TextEditingController(text: _conn.address);
     _audio.addListener(_onServiceUpdated);
     _conn.addListener(_onServiceUpdated);
+    _clip.ensureInitialized();
+    _clip.addListener(_onServiceUpdated);
 
     _pulseController = AnimationController(
       vsync: this,
@@ -96,6 +100,7 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
     _autoReconnectTimer?.cancel();
     _audio.removeListener(_onServiceUpdated);
     _conn.removeListener(_onServiceUpdated);
+    _clip.removeListener(_onServiceUpdated);
     _manualIpCtrl.dispose();
     _pulseController.dispose();
     _pageController.dispose();
@@ -1260,6 +1265,115 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
               ),
             ),
           ),
+
+          const SizedBox(height: 12),
+
+          // 7. TWO-WAY CLIPBOARD SYNC STRIP (Phone <-> PC)
+          NeuEntrance(
+            delayMs: 240,
+            child: _buildClipboardQuickCard(isConn),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildClipboardQuickCard(bool isConn) {
+    final enabled = _conn.clipboardSyncEnabled;
+    final preview = _clip.lastSyncedText.replaceAll(RegExp(r'\s+'), ' ').trim();
+    final dirTag = _clip.lastDirection == 'pc_to_phone'
+        ? 'From PC'
+        : (_clip.lastDirection == 'phone_to_pc' ? 'To PC' : '');
+    final subtitle = !enabled
+        ? 'Paused · Enable below or in Settings'
+        : (preview.isNotEmpty
+            ? (dirTag.isNotEmpty ? '$dirTag: $preview' : preview)
+            : (isConn
+                ? 'Active · Copied text syncs between Phone & PC'
+                : 'Connect to auto-sync copied text'));
+
+    return NeuCard(
+      borderRadius: 22,
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+      child: Row(
+        children: [
+          NeuWell(
+            borderRadius: 14,
+            lit: enabled && isConn,
+            padding: const EdgeInsets.all(10),
+            child: Icon(
+              Icons.content_paste_go_rounded,
+              color: enabled ? Colors.white : NeuColors.textMuted,
+              size: 19,
+            ),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    const Text(
+                      'Clipboard Sync',
+                      style: TextStyle(
+                        color: Colors.white,
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Text(
+                      enabled ? (isConn ? 'LIVE' : 'READY') : 'OFF',
+                      style: TextStyle(
+                        color: enabled && isConn ? Colors.white : NeuColors.textMuted,
+                        fontSize: 9.5,
+                        fontWeight: FontWeight.w700,
+                        letterSpacing: 0.6,
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  subtitle,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: NeuColors.textSecondary,
+                    fontSize: 11,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 8),
+          NeuButton(
+            borderRadius: 12,
+            height: 34,
+            padding: const EdgeInsets.symmetric(horizontal: 11),
+            onTap: (!enabled || !isConn)
+                ? null
+                : () async {
+                    HapticFeedback.selectionClick();
+                    final text = await _clip.checkAndSyncLocalToPc(force: true);
+                    if (!mounted) return;
+                    if (text != null && text.isNotEmpty) {
+                      _showToast('Clipboard pushed to ${_conn.pcHostname}');
+                    } else {
+                      _conn.requestPcClipboard();
+                      _showToast('Requested PC clipboard');
+                    }
+                  },
+            child: Text(
+              'Sync',
+              style: TextStyle(
+                color: (!enabled || !isConn) ? NeuColors.textMuted : Colors.white,
+                fontSize: 11.5,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+          ),
         ],
       ),
     );
@@ -1705,6 +1819,113 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
                       setState(() => _conn.autoConnect = val);
                       _conn.saveSettings();
                     },
+                  ),
+                ],
+              ),
+            ),
+          ),
+
+          const SizedBox(height: 12),
+
+          // Two-Way Clipboard Sync Card
+          NeuEntrance(
+            delayMs: 160,
+            child: NeuCard(
+              borderRadius: 22,
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      const Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              'Two-Way Clipboard Sync',
+                              style: TextStyle(color: Colors.white, fontSize: 13.5, fontWeight: FontWeight.w700),
+                            ),
+                            SizedBox(height: 2),
+                            Text(
+                              'Auto-sync copied text between Phone and Windows PC',
+                              style: TextStyle(color: NeuColors.textSecondary, fontSize: 11),
+                            ),
+                          ],
+                        ),
+                      ),
+                      Switch(
+                        value: _conn.clipboardSyncEnabled,
+                        activeThumbColor: Colors.black,
+                        activeTrackColor: Colors.white,
+                        inactiveThumbColor: NeuColors.textSecondary,
+                        inactiveTrackColor: const Color(0xFF1A1A20),
+                        onChanged: (val) {
+                          HapticFeedback.selectionClick();
+                          _conn.setClipboardSyncEnabled(val);
+                        },
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: NeuButton(
+                          borderRadius: 12,
+                          height: 36,
+                          padding: const EdgeInsets.symmetric(horizontal: 10),
+                          onTap: (!_conn.isConnected || !_conn.clipboardSyncEnabled)
+                              ? null
+                              : () async {
+                                  HapticFeedback.selectionClick();
+                                  final txt = await _clip.checkAndSyncLocalToPc(force: true);
+                                  if (mounted) {
+                                    _showToast(
+                                      txt != null && txt.isNotEmpty
+                                          ? 'Sent phone clipboard to PC'
+                                          : 'Phone clipboard is empty',
+                                    );
+                                  }
+                                },
+                          child: Text(
+                            'Push to PC',
+                            style: TextStyle(
+                              color: (!_conn.isConnected || !_conn.clipboardSyncEnabled)
+                                  ? NeuColors.textMuted
+                                  : Colors.white,
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: NeuButton(
+                          borderRadius: 12,
+                          height: 36,
+                          padding: const EdgeInsets.symmetric(horizontal: 10),
+                          onTap: (!_conn.isConnected || !_conn.clipboardSyncEnabled)
+                              ? null
+                              : () {
+                                  HapticFeedback.selectionClick();
+                                  _conn.requestPcClipboard();
+                                  _showToast('Fetched PC clipboard');
+                                },
+                          child: Text(
+                            'Pull from PC',
+                            style: TextStyle(
+                              color: (!_conn.isConnected || !_conn.clipboardSyncEnabled)
+                                  ? NeuColors.textMuted
+                                  : Colors.white,
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
                   ),
                 ],
               ),

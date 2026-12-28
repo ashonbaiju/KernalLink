@@ -10,6 +10,7 @@ import 'package:mobile_client/screens/file_transfer_screen.dart';
 import 'package:mobile_client/screens/home_screen.dart';
 import 'package:mobile_client/screens/truck_controller_screen.dart';
 import 'package:mobile_client/services/audio_service.dart';
+import 'package:mobile_client/services/clipboard_sync_service.dart';
 import 'package:mobile_client/services/connection_service.dart';
 import 'package:mobile_client/widgets/truck_cockpit_widgets.dart';
 
@@ -41,6 +42,7 @@ void main() {
     expect(find.text('Media\nRemote'), findsOneWidget);
     expect(find.text('ETS2 TruckPad'), findsOneWidget);
     expect(find.text('File Share'), findsOneWidget);
+    expect(find.text('Clipboard Sync'), findsOneWidget);
     expect(find.text('Menu'), findsOneWidget);
     expect(find.text('Connect'), findsOneWidget);
     expect(find.byIcon(Icons.settings_rounded), findsWidgets);
@@ -460,4 +462,75 @@ void main() {
       isTrue,
     );
   });
+
+  testWidgets(
+    'Two-way Clipboard Sync applies PC copies to phone, avoids echo loops, and pushes phone copies',
+    (WidgetTester tester) async {
+    final conn = ConnectionService();
+    final clip = ClipboardSyncService();
+    final sent = <Map<String, dynamic>>[];
+    final writtenToPhone = <String>[];
+
+    conn.clipboardSyncEnabled = true;
+    conn.debugSetConnectionState(ConnectionStateEnum.connected);
+    conn.debugPacketInterceptor = (pkt) => sent.add(pkt);
+
+    clip.debugResetState();
+    clip.debugClipboardWriter = (txt) async {
+      writtenToPhone.add(txt);
+      return true;
+    };
+    clip.debugClipboardReader = () async => 'copied on mobile phone';
+
+    addTearDown(() {
+      conn.debugPacketInterceptor = null;
+      conn.debugSetConnectionState(ConnectionStateEnum.disconnected);
+      conn.clipboardSyncEnabled = true;
+      conn.remoteClipboardNotifier.value = '';
+      clip.debugClipboardWriter = null;
+      clip.debugClipboardReader = null;
+      clip.debugResetState();
+    });
+
+    await tester.pumpWidget(const MaterialApp(home: HomeScreen()));
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(find.text('Clipboard Sync'), findsOneWidget);
+
+    // 1. PC -> Phone incoming clipboard_update writes cleanly without echoing back
+    conn.debugInjectMessage({
+      'type': 'clipboard_update',
+      'text': 'copied on windows pc',
+      'source': 'pc',
+    });
+    await tester.pump(const Duration(milliseconds: 50));
+
+    expect(writtenToPhone, ['copied on windows pc']);
+    expect(clip.lastSyncedText, 'copied on windows pc');
+    expect(clip.lastDirection, 'pc_to_phone');
+    expect(sent.where((p) => p['type'] == 'clipboard_update'), isEmpty);
+
+    // 2. Phone -> PC sync reads mobile clipboard and sends clipboard_update
+    await clip.checkAndSyncLocalToPc(force: true);
+    await tester.pump();
+    expect(
+      sent.any((p) => p['type'] == 'clipboard_update' && p['text'] == 'copied on mobile phone'),
+      isTrue,
+    );
+    expect(clip.lastDirection, 'phone_to_pc');
+
+    // 3. Disabling clipboard sync notifies PC and blocks incoming syncs
+    conn.setClipboardSyncEnabled(false);
+    expect(
+      sent.any((p) => p['type'] == 'clipboard_sync_control' && p['action'] == 'stop'),
+      isTrue,
+    );
+    conn.debugInjectMessage({
+      'type': 'clipboard_update',
+      'text': 'should be ignored while disabled',
+    });
+    await tester.pump();
+    expect(writtenToPhone, ['copied on windows pc']);
+  },
+  timeout: const Timeout(Duration(seconds: 15)),
+  );
 }

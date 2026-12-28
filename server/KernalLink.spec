@@ -23,6 +23,7 @@ a = Analysis(
         'driver_manager',
         'service_persistence',
         'file_transfer',
+        'clipboard_sync',
     ],
     hookspath=[],
     hooksconfig={},

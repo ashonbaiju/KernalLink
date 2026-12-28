@@ -32,6 +32,7 @@ import audio_streamer
 import driver_manager
 import service_persistence
 import file_transfer
+import clipboard_sync
 
 IS_BACKGROUND_MODE = ("--background" in sys.argv)
 if IS_BACKGROUND_MODE and "--panel" not in sys.argv and "--gui" not in sys.argv:
@@ -332,6 +333,7 @@ class TouchServer:
         self.monitor_mode_enabled = False
         self.audio_mode_enabled = False
         self.file_mode_enabled = False
+        self.clipboard_sync_enabled = True
         self.pending_setup_targets = []
         self.awaiting_setup_confirm = False
         self._setup_running = False
@@ -353,6 +355,10 @@ class TouchServer:
         )
         self._file_watch_task = None
         self._last_file_sig = None
+        # Two-way clipboard sync watcher (runs only while phone connected & sync enabled)
+        self.clipboard_watcher = clipboard_sync.ClipboardWatcher(
+            on_local_copy=self._on_pc_clipboard_copied,
+        )
         # Initialize virtual Xbox 360 controller only if ViGEmBus is present; core PC features always work without it
         self.get_or_create_gamepad(silent_if_missing=True)
         # Persistent WMI COM brightness controller + physical MAC addresses for Wake-on-LAN
@@ -567,12 +573,44 @@ class TouchServer:
             except Exception:
                 pass
 
+    def _on_pc_clipboard_copied(self, text: str):
+        """Called from ClipboardWatcher thread when PC user copies new text."""
+        if not self.clipboard_sync_enabled or not self.connected_clients:
+            return
+        if self._loop and not self._loop.is_closed():
+            try:
+                asyncio.run_coroutine_threadsafe(self.broadcast_clipboard_update(text), self._loop)
+            except Exception:
+                pass
+
+    async def broadcast_clipboard_update(self, text: str):
+        if not self.clipboard_sync_enabled or not text:
+            return
+        payload = json.dumps({
+            "type": "clipboard_update",
+            "text": text,
+            "source": "pc",
+            "ts": int(time.time() * 1000),
+        })
+        for ws in list(self.connected_clients):
+            try:
+                await ws.send(payload)
+            except Exception:
+                pass
+
+    def _sync_clipboard_watcher_state(self):
+        if self.clipboard_sync_enabled and len(self.connected_clients) > 0:
+            self.clipboard_watcher.start()
+        else:
+            self.clipboard_watcher.stop()
+
     def build_feature_state_payload(self) -> dict:
         return {
             "type": "feature_state",
             "screen_on": bool(self.screen_mode_enabled),
             "audio_on": bool(self.audio_mode_enabled and self.audio_relay.running),
             "file_on": bool(self.file_mode_enabled and self.file_server.running),
+            "clipboard_on": bool(self.clipboard_sync_enabled),
             "shared_dir": str(file_transfer.get_shared_dir()),
             "screen_sessions": len(self.screen_sessions),
             "monitor": self.current_monitor,
@@ -908,6 +946,7 @@ class TouchServer:
 
             self._client_by_ip[client_ip] = websocket
             self.connected_clients.add(websocket)
+            self._sync_clipboard_watcher_state()
             self.get_or_create_gamepad(silent_if_missing=True)
 
         # Send welcome/handshake ack + lightweight telemetry, dormant feature state, and fast driver status
@@ -1269,6 +1308,36 @@ class TouchServer:
                         else:
                             await websocket.send(json.dumps(self.build_file_list_payload()))
 
+                    elif msg_type == "clipboard_update":
+                        if not self.clipboard_sync_enabled:
+                            continue
+                        text = data.get("text")
+                        if isinstance(text, str) and text:
+                            ok = await asyncio.to_thread(self.clipboard_watcher.apply_remote_text, text)
+                            if ok:
+                                print(f"[*] Clipboard synced from Phone -> PC ({len(text)} chars)", flush=True)
+
+                    elif msg_type == "clipboard_get":
+                        if not self.clipboard_sync_enabled:
+                            continue
+                        current_text = await asyncio.to_thread(clipboard_sync.read_clipboard_text)
+                        if current_text:
+                            await websocket.send(json.dumps({
+                                "type": "clipboard_update",
+                                "text": current_text,
+                                "source": "pc",
+                                "ts": int(time.time() * 1000),
+                            }))
+
+                    elif msg_type == "clipboard_sync_control":
+                        action = str(data.get("action", "")).lower()
+                        if action in ("start", "on", "enable"):
+                            self.clipboard_sync_enabled = True
+                        elif action in ("stop", "off", "disable"):
+                            self.clipboard_sync_enabled = False
+                        self._sync_clipboard_watcher_state()
+                        await self.broadcast_feature_state()
+
                     elif msg_type == "get_server_status":
                         deep = bool(data.get("deep", False))
                         mon_count = len(screen_streamer.get_all_monitors()) if (self.screen_mode_enabled or deep) else 1
@@ -1278,6 +1347,7 @@ class TouchServer:
                             "screen_on": self.screen_mode_enabled,
                             "audio_on": self.audio_mode_enabled and self.audio_relay.running,
                             "file_on": self.file_mode_enabled and self.file_server.running,
+                            "clipboard_on": self.clipboard_sync_enabled,
                             "shared_dir": str(file_transfer.get_shared_dir()),
                             "screen_streaming": len(self.screen_sessions) > 0,
                             "screen_sessions": len(self.screen_sessions),
@@ -1341,6 +1411,7 @@ class TouchServer:
                     del self._client_by_ip[client_ip]
                     if not self.connected_clients:
                         was_screen = self.screen_mode_enabled or self.monitor_mode_enabled
+                        self.clipboard_watcher.stop()
                         await self.disable_screen_mode(reason="client_disconnected")
                         await self.disable_audio_mode(reason="client_disconnected")
                         await self.disable_file_mode(reason="client_disconnected")
