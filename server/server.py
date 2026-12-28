@@ -333,7 +333,7 @@ class TouchServer:
         self.monitor_mode_enabled = False
         self.audio_mode_enabled = False
         self.file_mode_enabled = False
-        self.clipboard_sync_enabled = True
+        self.clipboard_sync_enabled = False
         self.pending_setup_targets = []
         self.awaiting_setup_confirm = False
         self._setup_running = False
@@ -591,8 +591,22 @@ class TouchServer:
             "text": text,
             "source": "pc",
             "ts": int(time.time() * 1000),
+            "history": self.clipboard_watcher.get_history(),
         })
         for ws in list(self.connected_clients):
+            try:
+                await ws.send(payload)
+            except Exception:
+                pass
+
+    async def broadcast_clipboard_history(self):
+        if not self.clipboard_sync_enabled:
+            return
+        payload = json.dumps({
+            "type": "clipboard_history",
+            "items": self.clipboard_watcher.get_history(),
+        })
+        for ws in list(self.connected_clients | self.panel_clients):
             try:
                 await ws.send(payload)
             except Exception:
@@ -1316,27 +1330,57 @@ class TouchServer:
                             ok = await asyncio.to_thread(self.clipboard_watcher.apply_remote_text, text)
                             if ok:
                                 print(f"[*] Clipboard synced from Phone -> PC ({len(text)} chars)", flush=True)
+                                await self.broadcast_clipboard_history()
 
                     elif msg_type == "clipboard_get":
                         if not self.clipboard_sync_enabled:
                             continue
                         current_text = await asyncio.to_thread(clipboard_sync.read_clipboard_text)
                         if current_text:
+                            self.clipboard_watcher.record_history(current_text, source="pc")
                             await websocket.send(json.dumps({
                                 "type": "clipboard_update",
                                 "text": current_text,
                                 "source": "pc",
                                 "ts": int(time.time() * 1000),
+                                "history": self.clipboard_watcher.get_history(),
                             }))
+
+                    elif msg_type == "clipboard_history_get":
+                        if not self.clipboard_sync_enabled:
+                            continue
+                        items = await asyncio.to_thread(self.clipboard_watcher.seed_pc_history)
+                        await websocket.send(json.dumps({
+                            "type": "clipboard_history",
+                            "items": items,
+                        }))
+
+                    elif msg_type == "clipboard_clear_history":
+                        self.clipboard_watcher.clear_history()
+                        await self.broadcast_clipboard_history()
 
                     elif msg_type == "clipboard_sync_control":
                         action = str(data.get("action", "")).lower()
                         if action in ("start", "on", "enable"):
                             self.clipboard_sync_enabled = True
+                            self._sync_clipboard_watcher_state()
+                            items = await asyncio.to_thread(self.clipboard_watcher.seed_pc_history)
+                            await self.broadcast_feature_state()
+                            await self.broadcast_clipboard_history()
+                            if items:
+                                top = items[0].get("text", "")
+                                if top:
+                                    await websocket.send(json.dumps({
+                                        "type": "clipboard_update",
+                                        "text": top,
+                                        "source": items[0].get("source", "pc"),
+                                        "ts": items[0].get("ts", int(time.time() * 1000)),
+                                        "history": items,
+                                    }))
                         elif action in ("stop", "off", "disable"):
                             self.clipboard_sync_enabled = False
-                        self._sync_clipboard_watcher_state()
-                        await self.broadcast_feature_state()
+                            self._sync_clipboard_watcher_state()
+                            await self.broadcast_feature_state()
 
                     elif msg_type == "get_server_status":
                         deep = bool(data.get("deep", False))
@@ -1411,6 +1455,7 @@ class TouchServer:
                     del self._client_by_ip[client_ip]
                     if not self.connected_clients:
                         was_screen = self.screen_mode_enabled or self.monitor_mode_enabled
+                        self.clipboard_sync_enabled = False
                         self.clipboard_watcher.stop()
                         await self.disable_screen_mode(reason="client_disconnected")
                         await self.disable_audio_mode(reason="client_disconnected")

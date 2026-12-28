@@ -654,7 +654,19 @@ class ConnectionService extends ChangeNotifier {
             final clip = ClipboardSyncService();
             clip.onSendClipboardToPc = sendClipboardUpdate;
             clip.isConnectedCheck = () => isConnected;
-            unawaited(clip.handleRemoteClipboardUpdate(text));
+            unawaited(clip.handleRemoteClipboardUpdate(
+              text,
+              source: data['source']?.toString() ?? 'pc',
+              historyItems: data['history'] is List ? (data['history'] as List) : null,
+            ));
+            notifyListeners();
+          }
+        } else if (type == 'clipboard_history') {
+          if (data['items'] is List && clipboardSyncEnabled) {
+            final clip = ClipboardSyncService();
+            clip.onSendClipboardToPc = sendClipboardUpdate;
+            clip.isConnectedCheck = () => isConnected;
+            clip.handleRemoteHistory(data['items'] as List);
             notifyListeners();
           }
         } else if (type == 'file_list') {
@@ -680,6 +692,7 @@ class ConnectionService extends ChangeNotifier {
           clip.onSendClipboardToPc = sendClipboardUpdate;
           clip.isConnectedCheck = () => isConnected;
           if (clipboardSyncEnabled) {
+            sendPacket({'type': 'clipboard_sync_control', 'action': 'start'});
             clip.onConnected();
           } else {
             sendPacket({'type': 'clipboard_sync_control', 'action': 'stop'});
@@ -1007,6 +1020,19 @@ class ConnectionService extends ChangeNotifier {
   void requestPcClipboard() {
     if (!clipboardSyncEnabled) return;
     sendPacket({'type': 'clipboard_get'});
+  }
+
+  void requestClipboardHistory() {
+    if (!clipboardSyncEnabled) return;
+    sendPacket({'type': 'clipboard_history_get'});
+  }
+
+  void clearClipboardHistory() {
+    ClipboardSyncService().clearHistory();
+    if (isConnected) {
+      sendPacket({'type': 'clipboard_clear_history'});
+    }
+    notifyListeners();
   }
 
   void setClipboardSyncEnabled(bool enabled) {

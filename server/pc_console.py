@@ -525,15 +525,15 @@ class TouchPCConsole(ctk.CTk):
 
         self.lbl_clip_status = ctk.CTkLabel(
             clip_row,
-            text="TWO-WAY CLIPBOARD SYNC (PHONE <-> PC): ACTIVE WHEN CONNECTED",
+            text="TWO-WAY CLIPBOARD SYNC (PHONE <-> PC): STANDBY (OFF)",
             font=ctk.CTkFont(size=11, weight="bold"),
-            text_color="#10B981",
+            text_color="#94A3B8",
         )
         self.lbl_clip_status.pack(side="left")
 
         self.btn_clip_toggle = ctk.CTkButton(
             clip_row,
-            text="PAUSE CLIPBOARD SYNC",
+            text="ENABLE CLIPBOARD SYNC",
             width=180,
             height=30,
             font=ctk.CTkFont(size=11, weight="bold"),
@@ -1553,29 +1553,29 @@ class TouchPCConsole(ctk.CTk):
         self._update_file_status()
 
     def _toggle_clipboard_sync(self):
-        cur = bool(self._live_server_status.get("clipboard_on", True))
+        cur = bool(self._live_server_status.get("clipboard_on", False))
         next_state = not cur
         if self._send_ws_cmd({"type": "clipboard_sync_control", "action": "start" if next_state else "stop"}):
             self._live_server_status["clipboard_on"] = next_state
-            self.log_textbox.insert("end", f"[*] Two-Way Clipboard Sync {'ENABLED' if next_state else 'PAUSED'}.\n")
+            self.log_textbox.insert("end", f"[*] Two-Way Clipboard Sync {'ENABLED' if next_state else 'OFF'}.\n")
             self._update_file_status()
 
     def _update_file_status(self):
         try:
             file_on = bool(self._live_server_status.get("file_on", False))
-            clip_on = bool(self._live_server_status.get("clipboard_on", True))
+            clip_on = bool(self._live_server_status.get("clipboard_on", False))
             if hasattr(self, "lbl_clip_status"):
                 self.lbl_clip_status.configure(
                     text=(
-                        "TWO-WAY CLIPBOARD SYNC (PHONE <-> PC): ACTIVE WHEN CONNECTED"
+                        "TWO-WAY CLIPBOARD SYNC (PHONE <-> PC): ACTIVE (SHARING HISTORY)"
                         if clip_on
-                        else "TWO-WAY CLIPBOARD SYNC (PHONE <-> PC): PAUSED"
+                        else "TWO-WAY CLIPBOARD SYNC (PHONE <-> PC): STANDBY (OFF)"
                     ),
-                    text_color="#10B981" if clip_on else "#F87171",
+                    text_color="#10B981" if clip_on else "#94A3B8",
                 )
             if hasattr(self, "btn_clip_toggle"):
                 self.btn_clip_toggle.configure(
-                    text="PAUSE CLIPBOARD SYNC" if clip_on else "ENABLE CLIPBOARD SYNC"
+                    text="TURN OFF CLIPBOARD" if clip_on else "ENABLE CLIPBOARD SYNC"
                 )
             st = self._live_file_status if isinstance(self._live_file_status, dict) else {}
             running = bool(st.get("running", file_on))

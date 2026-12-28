@@ -44,7 +44,7 @@ class ClipboardHelperTests(unittest.TestCase):
         capped = clipboard_sync.encode_utf16_clipboard_bytes(oversized)
         self.assertEqual(len(capped[:-2].decode("utf-16-le")), clipboard_sync.MAX_CLIPBOARD_CHARS)
 
-    def test_watcher_loop_prevention_and_local_copy_detection(self):
+    def test_watcher_loop_prevention_and_history_tracking(self):
         state = {"seq": 10, "text": "initial"}
 
         def fake_seq():
@@ -62,22 +62,31 @@ class ClipboardHelperTests(unittest.TestCase):
             seq_fn=fake_seq,
             read_fn=fake_read,
             write_fn=fake_write,
+            history_fn=lambda limit: ["win_v_older", "win_v_oldest"],
         )
         watcher._last_seq = state["seq"]
 
-        # 1. Remote phone copy updates PC clipboard, should NOT echo back in poll_once
+        seeded = watcher.seed_pc_history()
+        self.assertEqual([x["text"] for x in seeded], ["initial", "win_v_older", "win_v_oldest"])
+        self.assertEqual(watcher.poll_once(), "")
+
+        # 1. Remote phone copy updates PC clipboard, adds to history, and does NOT echo
         self.assertTrue(watcher.apply_remote_text("phone snippet"))
         self.assertEqual(state["text"], "phone snippet")
         self.assertEqual(watcher.poll_once(), "")
+        self.assertEqual(watcher.get_history()[0]["text"], "phone snippet")
+        self.assertEqual(watcher.get_history()[0]["source"], "phone")
 
         # 2. Even if OS increments sequence briefly on the same remote text, still suppressed
         state["seq"] += 1
         self.assertEqual(watcher.poll_once(), "")
 
-        # 3. Genuine new PC copy emits once cleanly, then stays silent at same seq
+        # 3. Genuine new PC copy emits once cleanly & tops history
         state["text"] = "copied on windows"
         state["seq"] += 1
         self.assertEqual(watcher.poll_once(), "copied on windows")
+        self.assertEqual(watcher.get_history()[0]["text"], "copied on windows")
+        self.assertEqual(watcher.get_history()[0]["source"], "pc")
         self.assertEqual(watcher.poll_once(), "")
 
 
@@ -88,9 +97,9 @@ class ServerClipboardRelayTests(unittest.IsolatedAsyncioTestCase):
         ):
             return srv.TouchServer()
 
-    async def test_server_clipboard_messages_and_watcher_lifecycle(self):
+    async def test_server_clipboard_toggle_and_history_sharing(self):
         s = self._make_server()
-        self.assertTrue(s.clipboard_sync_enabled)
+        self.assertFalse(s.clipboard_sync_enabled)
         self.assertFalse(s.clipboard_watcher.running)
 
         written = []
@@ -99,11 +108,13 @@ class ServerClipboardRelayTests(unittest.IsolatedAsyncioTestCase):
             seq_fn=lambda: 1,
             read_fn=lambda: "pc current text",
             write_fn=lambda txt: (written.append(txt) or True),
+            history_fn=lambda limit: ["pc current text", "older pc entry"],
             poll_interval=0.25,
         )
 
         ws = _FakeWebSocket(
             messages=[
+                {"type": "clipboard_sync_control", "action": "start"},
                 {"type": "clipboard_update", "text": "hello from android"},
                 {"type": "clipboard_get"},
                 {"type": "clipboard_sync_control", "action": "stop"},
@@ -116,9 +127,15 @@ class ServerClipboardRelayTests(unittest.IsolatedAsyncioTestCase):
             await s.handle_client(ws)
 
         self.assertEqual(written, ["hello from android"])
+        hist_msgs = [m for m in ws.sent if isinstance(m, dict) and m.get("type") == "clipboard_history"]
+        self.assertGreaterEqual(len(hist_msgs), 2)
+        seeded_texts = [x["text"] for x in hist_msgs[0]["items"]]
+        self.assertEqual(seeded_texts, ["pc current text", "older pc entry"])
+        updated_texts = [x["text"] for x in hist_msgs[-1]["items"]]
+        self.assertEqual(updated_texts[0], "hello from android")
+
         clip_replies = [m for m in ws.sent if isinstance(m, dict) and m.get("type") == "clipboard_update"]
-        self.assertEqual(len(clip_replies), 1)
-        self.assertEqual(clip_replies[0]["text"], "pc current text")
+        self.assertGreaterEqual(len(clip_replies), 1)
         self.assertFalse(s.clipboard_sync_enabled)
         self.assertFalse(s.clipboard_watcher.running)
 

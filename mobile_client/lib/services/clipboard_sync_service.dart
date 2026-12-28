@@ -2,6 +2,18 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
+class ClipboardHistoryEntry {
+  final String text;
+  final String source; // 'pc' or 'phone'
+  final int ts;
+
+  const ClipboardHistoryEntry({
+    required this.text,
+    required this.source,
+    required this.ts,
+  });
+}
+
 class ClipboardSyncService extends ChangeNotifier {
   static final ClipboardSyncService _instance = ClipboardSyncService._internal();
   factory ClipboardSyncService() => _instance;
@@ -10,6 +22,7 @@ class ClipboardSyncService extends ChangeNotifier {
   static const MethodChannel _methodChannel = MethodChannel('com.touchcontroller.mobile_client/clipboard');
   static const EventChannel _eventChannel = EventChannel('com.touchcontroller.mobile_client/clipboard_events');
   static const int maxChars = 512 * 1024;
+  static const int maxHistoryItems = 30;
 
   StreamSubscription<dynamic>? _eventSub;
   bool _initialized = false;
@@ -25,6 +38,9 @@ class ClipboardSyncService extends ChangeNotifier {
 
   DateTime? _lastSyncedAt;
   DateTime? get lastSyncedAt => _lastSyncedAt;
+
+  final List<ClipboardHistoryEntry> _history = [];
+  List<ClipboardHistoryEntry> get history => List.unmodifiable(_history);
 
   String _lastEmittedText = '';
   String _lastRemoteText = '';
@@ -60,6 +76,57 @@ class ClipboardSyncService extends ChangeNotifier {
     _processLocalCopiedText(text);
   }
 
+  void recordLocalHistory(String rawText, {String source = 'phone', int? ts}) {
+    if (rawText.isEmpty) return;
+    final text = rawText.length > maxChars ? rawText.substring(0, maxChars) : rawText;
+    final stamp = ts ?? DateTime.now().millisecondsSinceEpoch;
+    _history.removeWhere((item) => item.text == text);
+    _history.insert(0, ClipboardHistoryEntry(text: text, source: source, ts: stamp));
+    if (_history.length > maxHistoryItems) {
+      _history.removeRange(maxHistoryItems, _history.length);
+    }
+  }
+
+  void handleRemoteHistory(List<dynamic> rawItems) {
+    ensureInitialized();
+    if (!_enabled) return;
+    final merged = <ClipboardHistoryEntry>[];
+    final seen = <String>{};
+
+    for (final raw in rawItems) {
+      if (raw is! Map) continue;
+      final txt = raw['text']?.toString() ?? '';
+      if (txt.isEmpty || seen.contains(txt)) continue;
+      seen.add(txt);
+      merged.add(
+        ClipboardHistoryEntry(
+          text: txt,
+          source: raw['source']?.toString() == 'phone' ? 'phone' : 'pc',
+          ts: (raw['ts'] as num?)?.toInt() ?? DateTime.now().millisecondsSinceEpoch,
+        ),
+      );
+    }
+
+    // Preserve any phone-side entries not yet in remote list
+    for (final existing in _history) {
+      if (!seen.contains(existing.text)) {
+        seen.add(existing.text);
+        merged.add(existing);
+      }
+    }
+
+    merged.sort((a, b) => b.ts.compareTo(a.ts));
+    _history
+      ..clear()
+      ..addAll(merged.take(maxHistoryItems));
+
+    if (_history.isNotEmpty && _lastSyncedText.isEmpty) {
+      _lastSyncedText = _history.first.text;
+      _lastDirection = _history.first.source == 'phone' ? 'phone_to_pc' : 'pc_to_phone';
+    }
+    notifyListeners();
+  }
+
   void _processLocalCopiedText(String rawText, {bool force = false}) {
     if (!_enabled || rawText.isEmpty) return;
     final text = rawText.length > maxChars ? rawText.substring(0, maxChars) : rawText;
@@ -76,6 +143,7 @@ class ClipboardSyncService extends ChangeNotifier {
     _lastSyncedText = text;
     _lastDirection = 'phone_to_pc';
     _lastSyncedAt = now;
+    recordLocalHistory(text, source: 'phone', ts: now.millisecondsSinceEpoch);
     if (isConnectedCheck?.call() ?? false) {
       onSendClipboardToPc?.call(text);
     }
@@ -120,7 +188,11 @@ class ClipboardSyncService extends ChangeNotifier {
     }
   }
 
-  Future<bool> handleRemoteClipboardUpdate(String rawText) async {
+  Future<bool> handleRemoteClipboardUpdate(
+    String rawText, {
+    String source = 'pc',
+    List<dynamic>? historyItems,
+  }) async {
     ensureInitialized();
     if (!_enabled || rawText.isEmpty) return false;
     final text = rawText.length > maxChars ? rawText.substring(0, maxChars) : rawText;
@@ -133,9 +205,34 @@ class ClipboardSyncService extends ChangeNotifier {
     _lastDirection = 'pc_to_phone';
     _lastSyncedAt = now;
 
+    if (historyItems != null) {
+      handleRemoteHistory(historyItems);
+    } else {
+      recordLocalHistory(text, source: source, ts: now.millisecondsSinceEpoch);
+    }
+
     final ok = await writeLocalClipboard(text);
     notifyListeners();
     return ok;
+  }
+
+  Future<void> selectAndSyncHistoryItem(ClipboardHistoryEntry entry) async {
+    ensureInitialized();
+    final text = entry.text;
+    if (text.isEmpty) return;
+    final now = DateTime.now();
+    _lastRemoteText = text;
+    _lastRemoteAt = now;
+    _lastEmittedText = text;
+    _lastSyncedText = text;
+    _lastDirection = 'phone_to_pc';
+    _lastSyncedAt = now;
+    recordLocalHistory(text, source: entry.source, ts: now.millisecondsSinceEpoch);
+    await writeLocalClipboard(text);
+    if (_enabled && (isConnectedCheck?.call() ?? false)) {
+      onSendClipboardToPc?.call(text);
+    }
+    notifyListeners();
   }
 
   Future<String?> checkAndSyncLocalToPc({bool force = false}) async {
@@ -171,6 +268,13 @@ class ClipboardSyncService extends ChangeNotifier {
     _processLocalCopiedText(text, force: true);
   }
 
+  void clearHistory() {
+    _history.clear();
+    _lastSyncedText = '';
+    _lastDirection = '';
+    notifyListeners();
+  }
+
   void setEnabled(bool value) {
     ensureInitialized();
     if (_enabled == value) return;
@@ -198,6 +302,7 @@ class ClipboardSyncService extends ChangeNotifier {
   @visibleForTesting
   void debugResetState() {
     _enabled = true;
+    _history.clear();
     _lastSyncedText = '';
     _lastDirection = '';
     _lastSyncedAt = null;

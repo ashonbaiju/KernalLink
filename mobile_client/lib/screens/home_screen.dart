@@ -1280,102 +1280,374 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
 
   Widget _buildClipboardQuickCard(bool isConn) {
     final enabled = _conn.clipboardSyncEnabled;
-    final preview = _clip.lastSyncedText.replaceAll(RegExp(r'\s+'), ' ').trim();
-    final dirTag = _clip.lastDirection == 'pc_to_phone'
-        ? 'From PC'
-        : (_clip.lastDirection == 'phone_to_pc' ? 'To PC' : '');
-    final subtitle = !enabled
-        ? 'Paused · Enable below or in Settings'
-        : (preview.isNotEmpty
-            ? (dirTag.isNotEmpty ? '$dirTag: $preview' : preview)
-            : (isConn
-                ? 'Active · Copied text syncs between Phone & PC'
-                : 'Connect to auto-sync copied text'));
+    final history = _clip.history;
+    final previewItems = history.take(3).toList(growable: false);
 
     return NeuCard(
       borderRadius: 22,
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-      child: Row(
+      highlighted: enabled && isConn,
+      padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          NeuWell(
-            borderRadius: 14,
-            lit: enabled && isConn,
-            padding: const EdgeInsets.all(10),
-            child: Icon(
-              Icons.content_paste_go_rounded,
-              color: enabled ? Colors.white : NeuColors.textMuted,
-              size: 19,
-            ),
-          ),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
+          Row(
+            children: [
+              NeuWell(
+                borderRadius: 14,
+                lit: enabled && isConn,
+                padding: const EdgeInsets.all(9),
+                child: Icon(
+                  Icons.content_paste_go_rounded,
+                  color: enabled ? Colors.white : NeuColors.textMuted,
+                  size: 18,
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    const Text(
-                      'Clipboard Sync',
-                      style: TextStyle(
-                        color: Colors.white,
-                        fontSize: 13.5,
-                        fontWeight: FontWeight.w700,
-                      ),
+                    Row(
+                      children: [
+                        const Text(
+                          'Clipboard Sync',
+                          style: TextStyle(
+                            color: Colors.white,
+                            fontSize: 13.5,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Text(
+                          enabled
+                              ? (isConn ? 'LIVE (${history.length})' : 'READY')
+                              : 'OFF',
+                          style: TextStyle(
+                            color: enabled && isConn ? Colors.white : NeuColors.textMuted,
+                            fontSize: 9.5,
+                            fontWeight: FontWeight.w700,
+                            letterSpacing: 0.6,
+                          ),
+                        ),
+                      ],
                     ),
-                    const SizedBox(width: 8),
+                    const SizedBox(height: 2),
                     Text(
-                      enabled ? (isConn ? 'LIVE' : 'READY') : 'OFF',
-                      style: TextStyle(
-                        color: enabled && isConn ? Colors.white : NeuColors.textMuted,
-                        fontSize: 9.5,
-                        fontWeight: FontWeight.w700,
-                        letterSpacing: 0.6,
+                      enabled
+                          ? (isConn
+                              ? 'Sharing copy history between Phone & PC'
+                              : 'Connect to PC to share copy history')
+                          : 'Turn ON to share Phone & PC copy history',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        color: NeuColors.textSecondary,
+                        fontSize: 11,
                       ),
                     ),
                   ],
                 ),
-                const SizedBox(height: 2),
-                Text(
-                  subtitle,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    color: NeuColors.textSecondary,
-                    fontSize: 11,
+              ),
+              Switch(
+                value: enabled,
+                activeThumbColor: Colors.black,
+                activeTrackColor: Colors.white,
+                inactiveThumbColor: NeuColors.textSecondary,
+                inactiveTrackColor: const Color(0xFF1A1A20),
+                onChanged: (val) {
+                  HapticFeedback.selectionClick();
+                  _conn.setClipboardSyncEnabled(val);
+                  if (val && isConn) {
+                    _conn.requestClipboardHistory();
+                  }
+                },
+              ),
+            ],
+          ),
+          if (enabled) ...[
+            const SizedBox(height: 10),
+            if (previewItems.isNotEmpty)
+              Column(
+                children: previewItems.map((entry) {
+                  final snippet = entry.text.replaceAll(RegExp(r'\s+'), ' ').trim();
+                  final tag = entry.source == 'phone' ? 'PHONE' : 'PC';
+                  return Padding(
+                    padding: const EdgeInsets.only(bottom: 6),
+                    child: NeuButton(
+                      borderRadius: 12,
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                      onTap: () async {
+                        HapticFeedback.selectionClick();
+                        await _clip.selectAndSyncHistoryItem(entry);
+                        if (mounted) {
+                          _showToast('Copied to Phone & PC clipboard');
+                        }
+                      },
+                      child: Row(
+                        children: [
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                            decoration: BoxDecoration(
+                              color: Colors.white.withValues(alpha: 0.12),
+                              borderRadius: BorderRadius.circular(6),
+                            ),
+                            child: Text(
+                              tag,
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontSize: 9,
+                                fontWeight: FontWeight.w700,
+                                letterSpacing: 0.4,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              snippet,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontSize: 11.5,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          const Icon(Icons.copy_rounded, color: NeuColors.textSecondary, size: 14),
+                        ],
+                      ),
+                    ),
+                  );
+                }).toList(growable: false),
+              ),
+            Row(
+              children: [
+                Expanded(
+                  child: NeuButton(
+                    borderRadius: 12,
+                    height: 34,
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                    onTap: () {
+                      HapticFeedback.selectionClick();
+                      if (isConn) {
+                        _conn.requestClipboardHistory();
+                      }
+                      _showClipboardHistorySheet();
+                    },
+                    child: Text(
+                      'Copy History (${history.length})',
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                NeuButton(
+                  borderRadius: 12,
+                  height: 34,
+                  padding: const EdgeInsets.symmetric(horizontal: 14),
+                  onTap: !isConn
+                      ? null
+                      : () async {
+                          HapticFeedback.selectionClick();
+                          final pushed = await _clip.checkAndSyncLocalToPc(force: true);
+                          _conn.requestClipboardHistory();
+                          if (!mounted) return;
+                          _showToast(
+                            pushed != null && pushed.isNotEmpty
+                                ? 'Synced clipboard & history with ${_conn.pcHostname}'
+                                : 'Synced PC clipboard history',
+                          );
+                        },
+                  child: Text(
+                    'Sync Now',
+                    style: TextStyle(
+                      color: !isConn ? NeuColors.textMuted : Colors.white,
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w700,
+                    ),
                   ),
                 ),
               ],
             ),
-          ),
-          const SizedBox(width: 8),
-          NeuButton(
-            borderRadius: 12,
-            height: 34,
-            padding: const EdgeInsets.symmetric(horizontal: 11),
-            onTap: (!enabled || !isConn)
-                ? null
-                : () async {
-                    HapticFeedback.selectionClick();
-                    final text = await _clip.checkAndSyncLocalToPc(force: true);
-                    if (!mounted) return;
-                    if (text != null && text.isNotEmpty) {
-                      _showToast('Clipboard pushed to ${_conn.pcHostname}');
-                    } else {
-                      _conn.requestPcClipboard();
-                      _showToast('Requested PC clipboard');
-                    }
-                  },
-            child: Text(
-              'Sync',
-              style: TextStyle(
-                color: (!enabled || !isConn) ? NeuColors.textMuted : Colors.white,
-                fontSize: 11.5,
-                fontWeight: FontWeight.w700,
-              ),
-            ),
-          ),
+          ],
         ],
       ),
+    );
+  }
+
+  void _showClipboardHistorySheet() {
+    showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: Colors.transparent,
+      isScrollControlled: true,
+      builder: (ctx) {
+        return AnimatedBuilder(
+          animation: Listenable.merge([_clip, _conn]),
+          builder: (context, _) {
+            final items = _clip.history;
+            final isConn = _conn.isConnected;
+            return Container(
+              constraints: BoxConstraints(
+                maxHeight: MediaQuery.of(context).size.height * 0.72,
+              ),
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 20),
+              decoration: const BoxDecoration(
+                color: Color(0xFF0A0A0D),
+                borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+                border: Border(top: BorderSide(color: Color(0x26FFFFFF))),
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Center(
+                    child: Container(
+                      width: 38,
+                      height: 4,
+                      decoration: BoxDecoration(
+                        color: Colors.white.withValues(alpha: 0.25),
+                        borderRadius: BorderRadius.circular(4),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  Row(
+                    children: [
+                      const Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              'Shared Clipboard History',
+                              style: TextStyle(
+                                color: Colors.white,
+                                fontSize: 16,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                            Text(
+                              'Tap any item to copy to Phone & PC',
+                              style: TextStyle(color: NeuColors.textSecondary, fontSize: 11),
+                            ),
+                          ],
+                        ),
+                      ),
+                      NeuButton(
+                        borderRadius: 10,
+                        height: 32,
+                        padding: const EdgeInsets.symmetric(horizontal: 10),
+                        onTap: items.isEmpty
+                            ? null
+                            : () {
+                                _conn.clearClipboardHistory();
+                              },
+                        child: Text(
+                          'Clear',
+                          style: TextStyle(
+                            color: items.isEmpty ? NeuColors.textMuted : Colors.white,
+                            fontSize: 11,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      NeuButton(
+                        borderRadius: 10,
+                        height: 32,
+                        padding: const EdgeInsets.symmetric(horizontal: 10),
+                        onTap: !isConn ? null : () => _conn.requestClipboardHistory(),
+                        child: Icon(
+                          Icons.refresh_rounded,
+                          color: isConn ? Colors.white : NeuColors.textMuted,
+                          size: 16,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  if (items.isEmpty)
+                    NeuWell(
+                      borderRadius: 16,
+                      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 24),
+                      child: Text(
+                        isConn
+                            ? 'No copied items yet. Copy text on Phone or PC (Ctrl+C) to sync here.'
+                            : 'Connect to your PC to load its Windows clipboard history.',
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(color: NeuColors.textSecondary, fontSize: 12),
+                      ),
+                    )
+                  else
+                    Flexible(
+                      child: ListView.separated(
+                        shrinkWrap: true,
+                        itemCount: items.length,
+                        separatorBuilder: (_, _) => const SizedBox(height: 8),
+                        itemBuilder: (context, idx) {
+                          final entry = items[idx];
+                          final tag = entry.source == 'phone' ? 'PHONE' : 'PC';
+                          return NeuButton(
+                            borderRadius: 14,
+                            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                            onTap: () async {
+                              HapticFeedback.selectionClick();
+                              await _clip.selectAndSyncHistoryItem(entry);
+                              if (ctx.mounted) Navigator.of(ctx).pop();
+                              if (mounted) {
+                                _showToast('Copied to Phone & PC clipboard');
+                              }
+                            },
+                            child: Row(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Container(
+                                  margin: const EdgeInsets.only(top: 2),
+                                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                                  decoration: BoxDecoration(
+                                    color: Colors.white.withValues(alpha: 0.14),
+                                    borderRadius: BorderRadius.circular(6),
+                                  ),
+                                  child: Text(
+                                    tag,
+                                    style: const TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 9,
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 10),
+                                Expanded(
+                                  child: Text(
+                                    entry.text,
+                                    maxLines: 3,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 12,
+                                      height: 1.35,
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                const Icon(Icons.copy_rounded, color: NeuColors.textSecondary, size: 15),
+                              ],
+                            ),
+                          );
+                        },
+                      ),
+                    ),
+                ],
+              ),
+            );
+          },
+        );
+      },
     );
   }
 

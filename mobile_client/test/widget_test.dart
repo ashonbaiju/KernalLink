@@ -496,20 +496,37 @@ void main() {
     await tester.pump(const Duration(milliseconds: 250));
     expect(find.text('Clipboard Sync'), findsOneWidget);
 
-    // 1. PC -> Phone incoming clipboard_update writes cleanly without echoing back
+    // 1. PC -> Phone incoming clipboard_update + clipboard_history populates history without echo
     conn.debugInjectMessage({
       'type': 'clipboard_update',
       'text': 'copied on windows pc',
       'source': 'pc',
+      'history': [
+        {'text': 'copied on windows pc', 'source': 'pc', 'ts': 2000},
+        {'text': 'win+v older clip', 'source': 'pc', 'ts': 1000},
+      ],
     });
     await tester.pump(const Duration(milliseconds: 50));
 
     expect(writtenToPhone, ['copied on windows pc']);
     expect(clip.lastSyncedText, 'copied on windows pc');
     expect(clip.lastDirection, 'pc_to_phone');
+    expect(clip.history.length, 2);
+    expect(find.text('Copy History (2)'), findsOneWidget);
+    expect(find.text('win+v older clip'), findsOneWidget);
     expect(sent.where((p) => p['type'] == 'clipboard_update'), isEmpty);
 
-    // 2. Phone -> PC sync reads mobile clipboard and sends clipboard_update
+    // 2. Tapping a history item copies it to phone and syncs it back to PC
+    await tester.ensureVisible(find.text('win+v older clip'));
+    await tester.tap(find.text('win+v older clip'));
+    await tester.pump();
+    expect(writtenToPhone.last, 'win+v older clip');
+    expect(
+      sent.any((p) => p['type'] == 'clipboard_update' && p['text'] == 'win+v older clip'),
+      isTrue,
+    );
+
+    // 3. Phone -> PC sync reads mobile clipboard and sends clipboard_update
     await clip.checkAndSyncLocalToPc(force: true);
     await tester.pump();
     expect(
@@ -518,8 +535,12 @@ void main() {
     );
     expect(clip.lastDirection, 'phone_to_pc');
 
-    // 3. Disabling clipboard sync notifies PC and blocks incoming syncs
-    conn.setClipboardSyncEnabled(false);
+    // 4. Direct Switch toggle on Home Clipboard Sync card disables & re-enables sync cleanly
+    final homeSwitch = find.byType(Switch).first;
+    await tester.ensureVisible(homeSwitch);
+    await tester.tap(homeSwitch);
+    await tester.pump();
+    expect(conn.clipboardSyncEnabled, isFalse);
     expect(
       sent.any((p) => p['type'] == 'clipboard_sync_control' && p['action'] == 'stop'),
       isTrue,
@@ -529,7 +550,15 @@ void main() {
       'text': 'should be ignored while disabled',
     });
     await tester.pump();
-    expect(writtenToPhone, ['copied on windows pc']);
+    expect(writtenToPhone.contains('should be ignored while disabled'), isFalse);
+
+    await tester.tap(homeSwitch);
+    await tester.pump();
+    expect(conn.clipboardSyncEnabled, isTrue);
+    expect(
+      sent.any((p) => p['type'] == 'clipboard_sync_control' && p['action'] == 'start'),
+      isTrue,
+    );
   },
   timeout: const Timeout(Duration(seconds: 15)),
   );
